@@ -1,0 +1,39 @@
+# demo.tk : a cruise controller, a gearbox and a simple vehicle, as Takt tasks.
+# Run:  python takt.py demo.tk          Compare backends:  python takt.py demo.tk --bench
+
+signal target: f64 = 30          # cruise target, m/s
+signal speed: f64 = 0            # m/s
+signal filtered: f64 = 0         # smoothed speed
+signal throttle: f64 = 0         # 0..1
+signal integ: f64 = 0            # integral part of the controller
+signal rpm: f64 = 800
+signal gear: i32 = 1
+signal odo: f64 = 0              # metres driven
+signal overspeed: bool = 0
+signal alive: u8 = 0             # rolling counter, wraps at 255
+
+every 1 ms task vehicle:
+    let force = throttle * 4000 / gear - 0.4 * speed * speed - 150
+    speed = max(speed + force / 1200 * 0.001, 0)
+    odo = odo + speed * 0.001
+    rpm = max(800, speed * 600 / gear)
+
+every 10 ms task cruise:
+    repeat 4:
+        filtered = filtered + (speed - filtered) * 0.25
+    let err = target - filtered
+    integ = clamp(integ + err * 0.01, -5, 5)
+    throttle = clamp(0.08 * err + 0.05 * integ, 0, 1)
+
+every 100 ms task gearbox:
+    when rpm > 3500 and gear < 6:
+        gear = gear + 1
+    else:
+        when rpm < 1500 and gear > 1:
+            gear = gear - 1
+
+every 100 ms task supervisor:
+    overspeed = speed > 35
+    alive = alive + 1
+
+can 0x1A0 every 20 ms: rpm as u16 scale 0.25, speed as u16 scale 0.01, gear as u8, alive as u8
