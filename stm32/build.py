@@ -103,6 +103,10 @@ for n, (ty, _) in prog["signals"].items():
     io = f" input adc PA{prog['inputs'][n]}" if n in prog["inputs"] else f" output pwm PA{prog['outputs'][n]}" if n in prog["outputs"] else ""
     add("S_" + n, ("f64" if ty == "f64" else f"int64 ({ty})") + io)
 add("tick", "int64")
+for n in prog["faults"]:
+    add("F_" + n, "fault: tick of first occurrence, -1 = not active")
+if prog["faults"]:
+    add("fault_any", "int64")
 for k in range(len(prog["can"])):
     add(f"CAN_{k}", "bytes8"); add(f"CNT_{k}", "int64")
 for n in ("tempo_last_cycles", "tempo_max_cycles", "tempo_over_1ms", "tempo_done"):

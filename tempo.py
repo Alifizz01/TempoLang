@@ -20,7 +20,10 @@ Language in one screen (see demo.tempo):
         repeat N: ...                            loop with a FIXED count (always terminates)
     can 0xID every N ms [offset M ms]: sig as u16 scale 0.25, sig as u8    pack signals into a CAN frame
     input NAME: adc PA1..PA7                     read-only f64 signal, volts 0..3.3 (STM32 ADC1; a plain signal on the host)
-    output NAME: pwm PA8..PA11                   f64 signal, duty 0..1, applied to TIM1 after the tasks (plain signal on the host)
+    output NAME: pwm PA8..PA11 [safe V]          f64 signal, duty 0..1, applied to TIM1 after the tasks (plain signal on the host);
+                                                 while any fault is active the kernel forces it to V (0..1, default 0)
+    fault NAME                                   a latched fault; raise NAME (in a normal task) activates it and stores the tick
+    when EXPR for N ms: ... else: ...            direct statement of a task: true for N ms in a row (N a multiple of the period)
     every N ms [offset M ms] sim task NAME:      host-only task (models the outside world, may write inputs); not in the cortex-m4 object
 There is no while loop, no recursion and no heap, so every task has a bounded run time.
 
@@ -40,8 +43,9 @@ def parse(src):
         text = raw.split("#", 1)[0].rstrip()
         if text.strip():
             lines.append((len(text) - len(text.lstrip()), text.strip(), no))
-    prog = {"signals": {}, "tasks": [], "can": [], "inputs": {}, "outputs": {}, "sim": set()}
-    sim, normal_writes = False, []              # normal_writes: (signal, line) set by non-sim tasks, checked against inputs at the end
+    prog = {"signals": {}, "tasks": [], "can": [], "inputs": {}, "outputs": {}, "sim": set(),
+            "faults": [], "safe": {}, "nwhen": 0}
+    sim, normal_writes, raises = False, [], []              # normal_writes: (signal, line) set by non-sim tasks, checked against inputs at the end; raises: (fault, line)
 
     def expr(text, no):
         try:
@@ -55,11 +59,24 @@ def parse(src):
             raise SyntaxError(f"line {no}: offset {offset} ms must be smaller than the period {period} ms")
         return period, offset, float(budget) if budget else period * 1000.0
 
-    def block(i, indent):
+    def block(i, indent, period=None):          # period is set only for the top level of a task body
         body = []
         while i < len(lines) and lines[i][0] == indent:
             _, t, no = lines[i]
             deeper = lines[i + 1][0] if i + 1 < len(lines) and lines[i + 1][0] > indent else None
+            if m := re.fullmatch(r"when (.+) for (\d+) ms:", t):
+                if period is None:
+                    raise SyntaxError(f"line {no}: 'when ... for N ms' must be a direct statement of a task, not nested in when, else or repeat")
+                n = int(m[2])
+                if n <= 0 or n % period:
+                    raise SyntaxError(f"line {no}: {n} ms must be greater than 0 and a multiple of the task period {period} ms")
+                k = prog["nwhen"]; prog["nwhen"] += 1
+                then, i = block(i + 1, deeper)
+                other = []
+                if i < len(lines) and lines[i][:2] == (indent, "else:"):
+                    other, i = block(i + 1, lines[i + 1][0])
+                body.append(("dwhen", expr(m[1], no), n // period, k, then, other))
+                continue
             if m := re.fullmatch(r"when (.+):", t):
                 then, i = block(i + 1, deeper)
                 other = []
@@ -71,7 +88,12 @@ def parse(src):
                 inner, i = block(i + 1, deeper)
                 body.append(("repeat", int(m[1]), inner))
                 continue
-            if m := re.fullmatch(r"let (\w+) = (.+)", t):
+            if m := re.fullmatch(r"raise (\w+)", t):
+                if sim:
+                    raise SyntaxError(f"line {no}: 'raise' is not allowed in a sim task (it does not exist on the chip)")
+                raises.append((m[1], no))
+                body.append(("raise", m[1]))
+            elif m := re.fullmatch(r"let (\w+) = (.+)", t):
                 body.append(("let", m[1], expr(m[2], no)))
             elif m := re.fullmatch(r"(\w+) = (.+)", t):
                 if not sim:
@@ -87,13 +109,28 @@ def parse(src):
         ind, t, no = lines[i]
         if ind:
             raise SyntaxError(f"line {no}: unexpected indentation")
-        if m := re.fullmatch(r"signal (\w+): (\w+) = (.+)", t):
+        if m := re.fullmatch(r"fault (\w+)", t):
+            if m[1] in prog["signals"] or m[1] in prog["faults"]:
+                raise SyntaxError(f"line {no}: '{m[1]}' is already declared")
+            prog["faults"].append(m[1])
+            i += 1
+        elif m := re.fullmatch(r"signal (\w+): (\w+) = (.+)", t):
+            if m[1] in prog["faults"]:
+                raise SyntaxError(f"line {no}: '{m[1]}' is already declared")
             if m[2] not in TYPES:
                 raise SyntaxError(f"line {no}: unknown type '{m[2]}'")
             prog["signals"][m[1]] = (m[2], float(ast.literal_eval(m[3])))
             i += 1
-        elif m := re.fullmatch(r"(input|output) (\w+): (\w+) (\w+)", t):
-            kind, name, mode, pin = m.groups()
+        elif m := re.fullmatch(r"(input|output) (\w+): (\w+) (\w+)(?: safe (\S+))?", t):
+            kind, name, mode, pin, safe = m.groups()
+            if safe and kind == "input":
+                raise SyntaxError(f"line {no}: 'safe' is only for outputs")
+            try:
+                safe = float(safe or 0)
+            except ValueError:
+                raise SyntaxError(f"line {no}: bad safe value")
+            if not 0 <= safe <= 1:
+                raise SyntaxError(f"line {no}: safe value {safe:g} must be between 0 and 1")
             if mode != ("adc" if kind == "input" else "pwm"):
                 raise SyntaxError(f"line {no}: an {kind} is '{'adc PA1..PA7' if kind == 'input' else 'pwm PA8..PA11'}', not '{mode}'")
             n = int(pin[2:]) if re.fullmatch(r"PA\d+", pin) else -1
@@ -101,15 +138,17 @@ def parse(src):
                 raise SyntaxError(f"line {no}: PA0 is the board's button; adc pins are PA1..PA7")
             if n not in (range(1, 8) if kind == "input" else range(8, 12)):
                 raise SyntaxError(f"line {no}: {mode} supports {'PA1..PA7' if kind == 'input' else 'PA8..PA11'}, not '{pin}'")
-            if name in prog["signals"]:
+            if name in prog["signals"] or name in prog["faults"]:
                 raise SyntaxError(f"line {no}: '{name}' is already declared")
             prog["signals"][name] = ("f64", 0.0)
             prog[kind + "s"][name] = n
+            if kind == "output":
+                prog["safe"][name] = safe
             i += 1
         elif m := re.fullmatch(r"every (\d+) ms(?: offset (\d+) ms)?(?: budget (\d+(?:\.\d*)?|\.\d+) us)?( sim)? task (\w+):", t):
             sched = timing(m[1], m[2], m[3], no)
             sim = bool(m[4])
-            body, i = block(i + 1, lines[i + 1][0])
+            body, i = block(i + 1, lines[i + 1][0], sched[0])
             prog["tasks"].append((*sched, m[5], body))
             if sim:
                 prog["sim"].add(m[5])
@@ -132,6 +171,9 @@ def parse(src):
     for name, no in normal_writes:
         if name in prog["inputs"]:
             raise SyntaxError(f"line {no}: input '{name}' is read-only in a normal task (only a sim task may write it)")
+    for name, no in raises:
+        if name not in prog["faults"]:
+            raise SyntaxError(f"line {no}: unknown fault '{name}'")
     prog["tasks"].sort(key=lambda t: t[0])      # rate-monotonic: shortest period runs first
     return prog
 
@@ -143,6 +185,8 @@ def local_names(body, out=None):
             out.append(s[1])
         elif s[0] == "when":
             local_names(s[2], out); local_names(s[3], out)
+        elif s[0] == "dwhen":
+            local_names(s[4], out); local_names(s[5], out)
         elif s[0] == "repeat":
             local_names(s[2], out)
     return out
@@ -159,9 +203,10 @@ class PyBackend:
     def __init__(self, prog):
         self.sig = list(prog["signals"])
         S = [v if prog["signals"][n][0] == "f64" else int(v) for n, (_, v) in prog["signals"].items()]
-        out = ["def make(S, CAN, CNT, _sqrt, _clamp):"]
+        self.prog = prog
+        out = ["def make(S, CAN, CNT, F, W, _sqrt, _clamp):"]
         for *_, name, body in prog["tasks"]:
-            out.append(f"    def task_{name}():")
+            out.append(f"    def task_{name}(tick):")
             out += self.block(prog, body, set(local_names(body)), 2) or ["        pass"]
         for k, (*_, fields) in enumerate(prog["can"]):
             out.append(f"    def can_{k}():")
@@ -174,16 +219,23 @@ class PyBackend:
             out.append(f"        CNT[{k}] += 1")
         out.append("    def run(t0, n):")
         out.append("        for tick in range(t0, t0 + n):")
-        for period, off, _, name, _ in prog["tasks"]:
-            out.append(f"            if tick % {period} == {off}: task_{name}()")
-        for k, (_, period, off, _, _) in enumerate(prog["can"]):
-            out.append(f"            if tick % {period} == {off}: can_{k}()")
+        for sim in (False, True):                   # order: normal tasks, fault override, CAN frames, sim tasks
+            for period, off, _, name, _ in prog["tasks"]:
+                if (name in prog["sim"]) == sim:
+                    out.append(f"            if tick % {period} == {off}: task_{name}(tick)")
+            if not sim:
+                if prog["faults"]:                  # safe state: only scripts that declare faults get this
+                    out.append("            if max(F) >= 0:")
+                    out += [f"                S[{self.sig.index(n)}] = {v!r}" for n, v in prog["safe"].items()] or ["                pass"]
+                for k, (_, period, off, _, _) in enumerate(prog["can"]):
+                    out.append(f"            if tick % {period} == {off}: can_{k}()")
         out += ["            pass", "    return run"]
         self.S, self.CAN, self.CNT = S, [[0] * 8 for _ in prog["can"]], [0] * len(prog["can"])
+        self.F = [-1] * len(prog["faults"])
         env = {}
         exec("\n".join(out), env)
         import math
-        self._run = env["make"](S, self.CAN, self.CNT, math.sqrt, lambda x, lo, hi: min(max(x, lo), hi))
+        self._run = env["make"](S, self.CAN, self.CNT, self.F, [0] * prog["nwhen"], math.sqrt, lambda x, lo, hi: min(max(x, lo), hi))
         self.tick = 0
 
     def ex(self, n, loc):
@@ -221,6 +273,17 @@ class PyBackend:
                     ty, i = prog["signals"][s[1]][0], self.sig.index(s[1])
                     v = {"f64": v, "i32": f"int({v})", "bool": f"(1 if {v} else 0)"}.get(ty, f"int({v}) & {TYPES[ty]}")
                     out.append(f"{pad}S[{i}] = {v}")
+            elif s[0] == "raise":
+                i = prog["faults"].index(s[1])
+                out.append(f"{pad}if F[{i}] < 0: F[{i}] = tick")
+            elif s[0] == "dwhen":
+                _, cnd, need, k, then, other = s
+                out.append(f"{pad}W[{k}] = min(W[{k}] + 1, {need}) if {self.ex(cnd, loc)} else 0")
+                out.append(f"{pad}if W[{k}] >= {need}:")
+                out += self.block(prog, then, loc, depth + 1) or [pad + "    pass"]
+                if other:
+                    out.append(f"{pad}else:")
+                    out += self.block(prog, other, loc, depth + 1)
             elif s[0] == "when":
                 out.append(f"{pad}if {self.ex(s[1], loc)}:")
                 out += self.block(prog, s[2], loc, depth + 1) or [pad + "    pass"]
@@ -237,6 +300,12 @@ class PyBackend:
 
     def signals(self):
         return {n: float(v) for n, v in zip(self.sig, self.S)}
+
+    def faults(self):
+        return {n: v if v >= 0 else None for n, v in zip(self.prog["faults"], self.F)}
+
+    def set(self, name, value):                     # write a signal from outside; unknown name: KeyError
+        self.S[self.sig.index(name)] = float(value) if self.prog["signals"][name][0] == "f64" else int(value)
 
     def frames(self):
         return [(self.CNT[k], bytes(self.CAN[k])) for k in range(len(self.CNT))]
@@ -266,17 +335,26 @@ class JitBackend:
             g.initializer = ir.Constant(g.value_type, init if ty == "f64" else int(init))
             self.g[name] = g
         tick = ir.GlobalVariable(mod, I64, "tick"); tick.initializer = ir.Constant(I64, 0)
+        self.tg, self.wc, self.F = tick, {}, {}
+        for n in prog["faults"]:                    # tick of first occurrence, -1 = not active
+            self.F[n] = ir.GlobalVariable(mod, I64, "F_" + n); self.F[n].initializer = ir.Constant(I64, -1)
+        if prog["faults"]:
+            self.fany = ir.GlobalVariable(mod, I64, "fault_any"); self.fany.initializer = ir.Constant(I64, 0)
         void = ir.FunctionType(ir.VoidType(), [])
         calls = []                                  # schedule entries: (label, period, offset, budget us, function)
-        for period, off, bud, name, body in prog["tasks"]:
-            if arm and name in prog["sim"]:         # sim tasks exist on the host only
-                continue
+
+        def task(t):
+            period, off, bud, name, body = t
             fn = ir.Function(mod, void, "task_" + name)
             fn.linkage = "internal"
             b = ir.IRBuilder(fn.append_basic_block("entry"))
             loc = {n: b.alloca(D, name=n) for n in local_names(body)}
             self.block(b, body, loc)
             b.ret_void(); calls.append((name, period, off, bud, fn))
+        for t in prog["tasks"]:
+            if t[3] not in prog["sim"]:
+                task(t)
+        nn = len(calls)                             # tasks come first; the fault override follows them
         for k, (cid, period, off, bud, fields) in enumerate(prog["can"]):
             buf = ir.GlobalVariable(mod, ir.ArrayType(I8, 8), f"CAN_{k}"); buf.initializer = ir.Constant(buf.value_type, [0] * 8)
             cnt = ir.GlobalVariable(mod, I64, f"CNT_{k}"); cnt.initializer = ir.Constant(I64, 0)
@@ -290,9 +368,12 @@ class JitBackend:
                     b.store(byte, b.gep(buf, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), pos)])); pos += 1
             b.store(b.add(b.load(cnt), ir.Constant(I64, 1)), cnt)
             b.ret_void(); calls.append((f"can 0x{cid:03X}", period, off, bud, fn))
+        for t in prog["tasks"]:
+            if t[3] in prog["sim"] and not arm:     # sim tasks exist on the host only
+                task(t)
         self.entries = [c[:4] for c in calls]
         # the kernel: one tick = 1 ms. Each entry has a countdown, loaded with its offset; at 0 it runs and reloads the
-        # period, then every counter counts down. No division. Order: tasks by period, then CAN frames.
+        # period, then every counter counts down. No division. Order: tasks by period, fault override, CAN frames, sim tasks.
         G = lambda name, v=0: setattr(g := ir.GlobalVariable(mod, I64, name), "initializer", ir.Constant(I64, v)) or g
         C = lambda v: ir.Constant(I64, v)
         ctr = [G(f"CTR_{k}", c[2]) for k, c in enumerate(calls)]
@@ -305,7 +386,8 @@ class JitBackend:
         def tick_fn(name, profiled):                # tempo_tick: exactly one tick (what a timer interrupt would call)
             fn = ir.Function(mod, void, name); fn.attributes.add("alwaysinline")
             b = ir.IRBuilder(fn.append_basic_block("entry"))
-            for k, (_, period, _, _, call) in enumerate(calls):
+            def entry(k):
+                _, period, _, _, call = calls[k]
                 with b.if_then(b.icmp_signed("==", b.load(ctr[k]), C(0))):
                     if profiled:
                         t0 = b.call(rd, []); b.call(call, []); d = b.sub(b.call(rd, []), t0)
@@ -318,6 +400,14 @@ class JitBackend:
                         b.call(call, [])
                     b.store(C(period), ctr[k])
                 b.store(b.sub(b.load(ctr[k]), C(1)), ctr[k])
+            for k in range(nn):
+                entry(k)
+            if prog["faults"]:                      # safe state: while any fault is active every output gets its safe value
+                with b.if_then(b.icmp_signed("!=", b.load(self.fany), C(0))):
+                    for n, v in prog["safe"].items():
+                        b.store(ir.Constant(D, v), self.g[n])
+            for k in range(nn, len(calls)):
+                entry(k)
             b.store(b.add(b.load(tick), C(1)), tick)
             b.ret_void()
             return fn
@@ -418,6 +508,21 @@ class JitBackend:
                     if TYPES[ty]:
                         v = b.and_(v, ir.Constant(I64, TYPES[ty]))
                 b.store(v, self.g[s[1]])
+            elif s[0] == "raise":
+                with b.if_then(b.icmp_signed("<", b.load(self.F[s[1]]), ir.Constant(I64, 0))):
+                    b.store(b.load(self.tg), self.F[s[1]]); b.store(ir.Constant(I64, 1), self.fany)
+            elif s[0] == "dwhen":
+                _, cnd, need, k, then, other = s
+                if k not in self.wc:
+                    g = self.wc[k] = ir.GlobalVariable(self.mod, I64, f"WC_{k}"); g.linkage = "internal"; g.initializer = ir.Constant(I64, 0)
+                N = ir.Constant(I64, need)
+                nx = b.add(b.load(self.wc[k]), ir.Constant(I64, 1))
+                nx = b.select(b.icmp_signed("<", nx, N), nx, N)
+                nx = b.select(b.fcmp_ordered("!=", self.ex(b, cnd, loc), ir.Constant(D, 0.0)), nx, ir.Constant(I64, 0))
+                b.store(nx, self.wc[k])
+                with b.if_else(b.icmp_signed(">=", nx, N)) as (yes, no):
+                    with yes: self.block(b, then, loc)
+                    with no: self.block(b, other, loc)
             elif s[0] == "when":
                 cond = b.fcmp_ordered("!=", self.ex(b, s[1], loc), ir.Constant(D, 0.0))
                 with b.if_else(cond) as (then, other):
@@ -459,8 +564,15 @@ class JitBackend:
             rows.append((label, period, act, cyc / act * ns if act else 0.0, mx * ns, mx * ns / (bud * 1000) * 100 if bud else float("inf"), miss))
         return rows
 
-    def _write(self, name, v):
-        ctypes.c_int64.from_address(self.ee.get_global_value_address(name)).value = v
+    def _write(self, name, v, ctype=ctypes.c_int64):
+        ctype.from_address(self.ee.get_global_value_address(name)).value = v
+
+    def set(self, name, value):                     # write a signal from outside; unknown name: KeyError
+        f64 = self.prog["signals"][name][0] == "f64"
+        self._write("S_" + name, float(value) if f64 else int(value), ctypes.c_double if f64 else ctypes.c_int64)
+
+    def faults(self):
+        return {n: v if (v := self._read("F_" + n, ctypes.c_int64)) >= 0 else None for n in self.prog["faults"]}
 
     def _read(self, name, ctype):
         return ctype.from_address(self.ee.get_global_value_address(name)).value
@@ -489,6 +601,8 @@ def report(be, prog, ms, load_s, run_s):
         print(f"  {n:10s} = {v:.6g}")
     for (cid, period, *_), (count, data) in zip(prog["can"], be.frames()):
         print(f"  CAN 0x{cid:03X} every {period} ms: {count} frames, last = {data.hex(' ').upper()}")
+    for n, v in be.faults().items():
+        print(f"  fault {n}: not active" if v is None else f"  FAULT {n}: active since tick {v}")
 
 
 REPS = 7
@@ -576,7 +690,7 @@ def main(argv):
         report(jit, prog, ms, jl, jr); report(py, prog, ms, pl, pr)
         a, b = jit.signals(), py.signals()
         worst = max(abs(a[k] - b[k]) / max(1.0, abs(b[k])) for k in a)
-        same = a == b and jit.frames() == py.frames()          # bit for bit
+        same = a == b and jit.frames() == py.frames() and jit.faults() == py.faults()        # bit for bit
         print(f"\nSame results on both backends: {'YES' if same else 'NO'} (largest relative difference {worst:.2e})")
         print(f"Speed-up of machine code over plain Python: {pr / jr:.0f}x")
         tms = max(ms, 1_000_000)

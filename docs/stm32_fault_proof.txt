@@ -1,0 +1,184 @@
+Tempo on an STM32F405/F407: fault detection and safe state on the real circuit, raw measurements
+===============================================================================================
+Date: 2026-12-02. Script: rc.tempo with the fault `loop_open` (raised when |target - volts| > 0.2 V for 200 ms;
+both outputs have `safe 0`). Firmware: python stm32/build.py rc.tempo, flashed over ST-Link. The flash was read
+back after the test and is byte for byte the image built from the commit that adds this file (6240 bytes).
+Board and circuit as in docs/stm32_rc_proof.txt. Everything below was read from the running chip over the
+debugger with python stm32/peek.py <STM32_Programmer_CLI.exe> build [--step TARGET]; the LED was watched by eye.
+The summary is computed from the raw output that follows it.
+
+SUMMARY
+-------
+A. Unreachable target, timed with the trace (no hands involved)
+   Before: 2.000 V at target 2.0, duty 60.40 %, fault not active.
+   The debugger wrote target = 5.0 while the trace was running. First sample away from 2.0 V: sample 7.
+   Samples 60 to 199: 3.311 to 3.321 V (duty at 100 %, the 5 V cannot be reached).
+   First falling sample: 206 (3.318 V -> 2.785 V), 199 ms after sample 7; below 0.05 V from sample 235.
+   Read afterwards: FAULT loop_open active since tick 21408, drive = 0, ok = 0, 0.004 V.
+   Target set back to 2.0: fault still active since tick 21408, drive = 0, 0.004 V (latched).
+   Restart from the debugger: fault not active, 1.998 V, duty 60.40 %.
+
+B. Measuring wire pulled by hand (the wire from the node to PA3, pulled out of the breadboard)
+   After pulling: FAULT loop_open active since tick 230362 (read at tick 253336), drive = 0, ok = 0;
+   the open pin read 0.851 V. Seen by eye: the LED went dark.
+   Wire plugged back: the pin read 0.004 V (the real node voltage with the output off), fault still active since
+   tick 230362, drive = 0. Seen by eye: the LED stayed dark.
+   RST button pressed: fault not active, 2.000 V, duty 60.40 %. Seen by eye: the LED came back on.
+
+Timing: one tick took at most 4634 of 16000 cycles in all readings; no tick ran over 1 ms.
+Not explained: in trace A the two samples after the debugger write read 1.786 and 1.893 V before the rise
+(a dip of 0.2 V). A few minutes later the reading wobbled for a while (1.94 / 1.95 / 2.11 V) until a loose
+contact on the breadboard settled, so a contact problem is the likely cause, but this was not established.
+
+RAW OUTPUT
+----------
+
+$ peek.py   (before)
+  volts      = 2.00029   (f64 input adc PA3)
+  drive      = 0.603984   (f64 output pwm PA8)
+  ok         = 1   (f64 output pwm PA10)
+  target     = 2   (f64)
+  err_abs    = 0.00672922   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  fault loop_open: not active
+  tick = 20934, last tick 4631 cycles, max 4634 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1491 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 2464
+
+$ peek.py --step 5.0
+trace: 256 samples, 1 per ms
+    0 ms: 1.999 2.001 1.999 2.001 2.001 2.004 1.999 1.786
+    8 ms: 1.893 2.017 2.150 2.293 2.438 2.581 2.705 2.806
+   16 ms: 2.892 2.960 3.020 3.068 3.105 3.138 3.167 3.190
+   24 ms: 3.207 3.224 3.238 3.253 3.259 3.268 3.275 3.279
+   32 ms: 3.285 3.289 3.290 3.293 3.297 3.298 3.300 3.302
+   40 ms: 3.301 3.307 3.306 3.305 3.305 3.308 3.305 3.307
+   48 ms: 3.309 3.307 3.312 3.311 3.310 3.308 3.311 3.308
+   56 ms: 3.312 3.314 3.313 3.314 3.311 3.314 3.311 3.315
+   64 ms: 3.317 3.311 3.311 3.313 3.315 3.312 3.312 3.315
+   72 ms: 3.312 3.314 3.311 3.315 3.312 3.315 3.318 3.312
+   80 ms: 3.315 3.314 3.313 3.315 3.316 3.317 3.316 3.313
+   88 ms: 3.316 3.316 3.319 3.316 3.315 3.316 3.316 3.318
+   96 ms: 3.315 3.316 3.316 3.316 3.315 3.315 3.317 3.315
+  104 ms: 3.314 3.319 3.318 3.317 3.317 3.316 3.316 3.312
+  112 ms: 3.314 3.315 3.316 3.314 3.318 3.316 3.316 3.318
+  120 ms: 3.317 3.313 3.315 3.315 3.318 3.316 3.319 3.317
+  128 ms: 3.316 3.318 3.319 3.320 3.315 3.319 3.316 3.314
+  136 ms: 3.319 3.316 3.316 3.318 3.318 3.319 3.316 3.317
+  144 ms: 3.318 3.314 3.316 3.315 3.316 3.315 3.317 3.318
+  152 ms: 3.319 3.317 3.319 3.316 3.318 3.320 3.318 3.315
+  160 ms: 3.315 3.316 3.317 3.316 3.315 3.315 3.318 3.316
+  168 ms: 3.313 3.318 3.317 3.318 3.316 3.316 3.318 3.317
+  176 ms: 3.318 3.316 3.318 3.317 3.316 3.316 3.319 3.318
+  184 ms: 3.321 3.319 3.317 3.320 3.319 3.317 3.318 3.318
+  192 ms: 3.316 3.319 3.318 3.319 3.318 3.317 3.320 3.315
+  200 ms: 3.319 3.318 3.318 3.318 3.318 3.318 2.785 2.291
+  208 ms: 1.903 1.587 1.329 1.119 0.947 0.802 0.681 0.582
+  216 ms: 0.496 0.425 0.365 0.315 0.272 0.235 0.204 0.180
+  224 ms: 0.157 0.137 0.123 0.108 0.097 0.087 0.076 0.070
+  232 ms: 0.063 0.057 0.053 0.048 0.045 0.041 0.037 0.035
+  240 ms: 0.033 0.032 0.030 0.029 0.028 0.027 0.024 0.024
+  248 ms: 0.023 0.021 0.023 0.021 0.020 0.019 0.019 0.018
+  volts      = 0.00405903   (f64 input adc PA3)
+  drive      = 0   (f64 output pwm PA8)
+  ok         = 0   (f64 output pwm PA10)
+  target     = 5   (f64)
+  err_abs    = 4.99432   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  FAULT loop_open: active since tick 21408
+  tick = 22409, last tick 4413 cycles, max 4634 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1491 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 5
+
+$ peek.py --step 2.0   (fault already active)
+trace: 256 samples, 1 per ms
+    0 ms: 0.004 0.005 0.003 0.003 0.005 0.005 0.004 0.004
+    8 ms: 0.004 0.004 0.005 0.005 0.004 0.003 0.002 0.002
+   16 ms: 0.005 0.005 0.006 0.003 0.004 0.003 0.003 0.004
+   24 ms: 0.004 0.004 0.003 0.003 0.004 0.006 0.004 0.003
+   32 ms: 0.004 0.003 0.004 0.004 0.004 0.004 0.005 0.004
+   40 ms: 0.004 0.004 0.005 0.003 0.003 0.002 0.003 0.005
+   48 ms: 0.003 0.003 0.005 0.004 0.004 0.003 0.005 0.006
+   56 ms: 0.005 0.005 0.001 0.006 0.002 0.006 0.003 0.004
+   64 ms: 0.003 0.005 0.004 0.005 0.004 0.003 0.005 0.005
+   72 ms: 0.004 0.004 0.003 0.006 0.004 0.004 0.004 0.003
+   80 ms: 0.005 0.006 0.003 0.004 0.004 0.005 0.005 0.004
+   88 ms: 0.002 0.002 0.002 0.005 0.003 0.004 0.003 0.004
+   96 ms: 0.003 0.005 0.004 0.005 0.005 0.004 0.003 0.004
+  104 ms: 0.005 0.005 0.004 0.004 0.004 0.003 0.003 0.004
+  112 ms: 0.003 0.004 0.004 0.003 0.005 0.004 0.004 0.005
+  120 ms: 0.005 0.006 0.003 0.004 0.004 0.005 0.003 0.003
+  128 ms: 0.002 0.002 0.006 0.003 0.004 0.004 0.004 0.004
+  136 ms: 0.004 0.004 0.005 0.006 0.004 0.004 0.003 0.003
+  144 ms: 0.004 0.004 0.004 0.004 0.003 0.004 0.005 0.004
+  152 ms: 0.004 0.004 0.003 0.002 0.005 0.005 0.004 0.005
+  160 ms: 0.005 0.004 0.006 0.004 0.003 0.005 0.005 0.005
+  168 ms: 0.003 0.005 0.003 0.003 0.003 0.003 0.003 0.004
+  176 ms: 0.002 0.005 0.004 0.003 0.003 0.006 0.004 0.005
+  184 ms: 0.004 0.002 0.003 0.003 0.002 0.004 0.005 0.003
+  192 ms: 0.004 0.005 0.004 0.005 0.004 0.003 0.003 0.005
+  200 ms: 0.004 0.004 0.003 0.006 0.004 0.004 0.002 0.003
+  208 ms: 0.003 0.003 0.003 0.004 0.005 0.003 0.005 0.003
+  216 ms: 0.005 0.004 0.003 0.004 0.003 0.003 0.003 0.003
+  224 ms: 0.005 0.004 0.003 0.003 0.002 0.003 0.004 0.004
+  232 ms: 0.004 0.004 0.006 0.006 0.005 0.003 0.002 0.005
+  240 ms: 0.004 0.003 0.005 0.004 0.003 0.003 0.004 0.003
+  248 ms: 0.003 0.003 0.003 0.003 0.004 0.003 0.005 0.003
+  volts      = 0.00405631   (f64 input adc PA3)
+  drive      = 0   (f64 output pwm PA8)
+  ok         = 0   (f64 output pwm PA10)
+  target     = 2   (f64)
+  err_abs    = 1.99675   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  FAULT loop_open: active since tick 21408
+  tick = 25961, last tick 4416 cycles, max 4634 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1491 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 4
+
+$ peek.py   (after a restart from the debugger)
+  volts      = 1.99814   (f64 input adc PA3)
+  drive      = 0.604019   (f64 output pwm PA8)
+  ok         = 1   (f64 output pwm PA10)
+  target     = 2   (f64)
+  err_abs    = 0.000572136   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  fault loop_open: not active
+  tick = 3416, last tick 4631 cycles, max 4633 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1492 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 2465
+
+$ peek.py   (measuring wire pulled)
+  volts      = 0.851014   (f64 input adc PA3)
+  drive      = 0   (f64 output pwm PA8)
+  ok         = 0   (f64 output pwm PA10)
+  target     = 2   (f64)
+  err_abs    = 1.15735   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  FAULT loop_open: active since tick 230362
+  tick = 253336, last tick 4420 cycles, max 4634 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1492 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 1049
+
+$ peek.py   (wire plugged back)
+  volts      = 0.00405903   (f64 input adc PA3)
+  drive      = 0   (f64 output pwm PA8)
+  ok         = 0   (f64 output pwm PA10)
+  target     = 2   (f64)
+  err_abs    = 1.99594   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  FAULT loop_open: active since tick 230362
+  tick = 455156, last tick 4416 cycles, max 4634 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1491 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 6
+
+$ peek.py   (after the RST button)
+  volts      = 2.00029   (f64 input adc PA3)
+  drive      = 0.603992   (f64 output pwm PA8)
+  ok         = 1   (f64 output pwm PA10)
+  target     = 2   (f64)
+  err_abs    = 0.000239126   (f64)
+  node       = 0   (f64)
+  wire_off   = 0   (int64 (bool))
+  fault loop_open: not active
+  tick = 11838, last tick 4633 cycles, max 4633 cycles (1 ms = 16000), over 1 ms: 0
+  ADC raw: internal reference 1491 (about 1500 when VREF+ is 3.3 V, so VREF+ is about 3.32 V), last input 2464

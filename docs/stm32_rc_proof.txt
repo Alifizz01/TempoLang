@@ -1,7 +1,7 @@
 Tempo on an STM32F405/F407: closed loop on a real RC circuit, raw measurements
 ===============================================================================
-Date: 2026-12-02. Script: rc.tempo (this commit). Firmware: python stm32/build.py rc.tempo, flashed over ST-Link.
-The flash was read back after the measurements and is byte for byte the image built from this commit (4744 bytes).
+Date: 2026-12-02. Script: rc.tempo as of commit 935dead (before the fault handling). Firmware: python stm32/build.py rc.tempo, flashed over ST-Link.
+The flash was read back after the measurements and is byte for byte the image built from that commit (4744 bytes).
 Board: STM32F4 board, device ID 0x413 (STM32F405/F407 family), 16 MHz internal clock, no operating system.
 Circuit: PA8 (PWM) -> resistor (100 kOhm intended, value not measured) -> node -> 0.1 uF (marked 104) to GND;
          node -> PA3 (ADC); PA10 -> 330 Ohm -> LED -> GND.

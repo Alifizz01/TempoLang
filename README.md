@@ -58,12 +58,41 @@ the period; the parser rejects anything else). `budget` is the time one run may 
 microseconds, decimals allowed; the default is the period. CAN frames have no budget syntax
 and use the default.
 
+Faults and a safe state are part of the language (details under "Inputs, outputs and the RC loop"):
+
+```
+output drive: pwm PA8 safe 0
+fault loop_open
+
+every 1 ms task control:
+    when err_abs > 0.2 for 200 ms:
+        raise loop_open
+```
+
 ## Kernel
 
-One tick is 1 ms. Every schedule entry (tasks sorted by period, equal periods in file
-order, then CAN frames) has a countdown counter, started at its offset. In each tick, for
-each entry: if the counter is 0, run the entry and reload the counter with the period; then
-decrement the counter. There is no division or modulo at run time.
+One tick is 1 ms. Every schedule entry (normal tasks sorted by period, equal periods in file
+order, then CAN frames, then sim tasks) has a countdown counter, started at its offset. In each
+tick, for each entry: if the counter is 0, run the entry and reload the counter with the period;
+then decrement the counter. There is no division or modulo at run time.
+
+The order inside one tick, on every backend:
+
+1. normal tasks, sorted by period, equal periods in file order;
+2. only if the script declares faults: if any fault is active, every output signal is set to its
+   safe value. The signal itself is overwritten, so tasks, CAN frames, the debugger and the pin
+   all see the safe value. This step is not a schedule entry and has no statistics;
+3. CAN frames;
+4. sim tasks (host backends only, see below), sorted by period, equal periods in file order;
+5. the tick counter is incremented.
+
+Sim tasks run last because on the chip the outside world also reacts after the outputs are
+written. A script that declares no fault gets no code for step 2.
+
+State per fault: an integer with the tick of first occurrence, -1 while the fault is not active
+(`F_<name>` in the JIT and in the cortex-m4 object), and one flag `fault_any` (0 or 1). A fault
+stays active until the program restarts. Each `when ... for N ms` statement has a hidden integer
+counter that starts at 0.
 
 The module exports:
 
@@ -184,11 +213,11 @@ vehicle is a formula and no CAN frame leaves the chip. The test with real pins i
 
 ## Inputs, outputs and the RC loop
 
-Three lines connect a script to pins (supported on the STM32F405/F407 build; plain signals on the host):
+These lines connect a script to pins (supported on the STM32F405/F407 build; plain signals on the host):
 
 ```
 input NAME: adc PA3                  # read-only f64, volts 0..3.3
-output NAME: pwm PA8                 # f64, duty 0..1
+output NAME: pwm PA8 safe 0          # f64, duty 0..1; safe value while a fault is active
 every 1 ms sim task NAME:            # host only, may write inputs
 ```
 
@@ -202,13 +231,50 @@ every 1 ms sim task NAME:            # host only, may write inputs
 - `every N ms [offset M ms] sim task NAME:` exists only on the host backends (JIT and Python) and is left out of
   the cortex-m4 object. It models the outside world so the same script runs on the laptop. Ordering stays by
   period, stable.
+- `safe V` on an output: V is a number from 0 to 1, default 0. While any fault is active the kernel writes V to
+  the output signal every tick, after the tasks (see "Kernel"). `safe` on an input, or a value outside 0..1, is a
+  `SyntaxError`.
 - Any other pin or mode is a `SyntaxError` with the line number. On the host, inputs and outputs start at 0.
+
+Faults and the duration operator:
+
+```
+fault NAME                           # top level: declares a latched fault
+raise NAME                           # statement in a normal task, at any nesting depth
+when COND for N ms:                  # optional else: block
+```
+
+- `fault NAME` declares a fault. The name must not be used by a signal, input, output or another fault. The order
+  of declaration is kept.
+- `raise NAME` makes the fault active if it is not active yet and stores the current tick as its first occurrence.
+  Faults are latched: they stay active until the program restarts. Raising an undeclared fault, or raising in a
+  sim task (it does not exist on the chip), is a `SyntaxError`.
+- `when COND for N ms:` is allowed only as a direct statement of a task body, not inside `when`, `else` or
+  `repeat`. N must be greater than 0 and a multiple of the task period; need = N / period. The statement has a
+  hidden counter: on every run of the task, counter = min(counter + 1, need) if COND is non-zero, else 0. The
+  block runs if counter >= need, otherwise the `else:` block runs. With a 1 ms task and `for 5 ms` the block first
+  runs in the fifth consecutive run in which COND is true. It is also allowed in sim tasks.
+- Both backends have `faults()`, which returns `{name: tick or None}` in declaration order, and
+  `set(name, value)`, which writes a signal from outside (float for f64 signals, `int(value)` for the integer and
+  bool signals; an unknown name is a `KeyError`). The command-line report prints one line per fault:
+  `fault NAME: not active` or `FAULT NAME: active since tick N`. `--bench` also requires the faults of both
+  backends to be equal.
+- On the STM32 build, `stm32/build.py` adds every `F_<name>` and `fault_any` to the symbols json, and
+  `stm32/peek.py` prints the fault lines after the signals. `startup.c` is unchanged: the override happens inside
+  `tempo_tick`, which is called between `io_read` and `io_write`.
 
 `rc.tempo` is the first closed loop: an integral controller drives PA8 so that the voltage measured on PA3
 reaches the signal `target` (2.0 V at start). PA10 is an indicator output that is fully on while the voltage is
 within 0.05 V of the target. `python tempo.py rc.tempo --ms 2000` runs it on the laptop with the sim task `rc`
 standing in for the circuit (volts within 0.01 of 2.0 after 2000 ticks, checked in `test_tempo.py`); on the chip
 the sim task is absent and the real pins are used.
+
+`rc.tempo` declares the fault `loop_open` and raises it when `err_abs` stays above 0.2 V for 200 ms. `drive` and
+`ok` have `safe 0`, so from then on both outputs are forced to 0 every tick. On the laptop the signal `wire_off`
+plays a disconnected measuring wire: with `set("wire_off", 1)` the sim task makes `volts` read 1.07 V, and the
+fault is raised in the 200th run in a row that sees the wrong reading (tick 1200 when set before tick 1000, checked
+in `test_tempo.py` on both backends). The same happens with an unreachable target (`set("target", 5.0)` before tick
+1000 gives tick 1199). The `node` signal holds the simulated capacitor voltage.
 
 `python stm32/build.py rc.tempo` generates `build/tempo_io.c` (clock enables, pin modes by read-modify-write on the
 used pins only, TIM1, ADC1 with a bounded wait, and the read and write functions). A script with I/O runs without
@@ -244,9 +310,9 @@ python stm32/peek.py <STM32_Programmer_CLI.exe> build               # live signa
 python stm32/peek.py <STM32_Programmer_CLI.exe> build --step 1.0    # write `target`, read back a 256 ms trace
 ```
 
-### Results
+### Results: control loop
 
-Everything here was read from the running chip over the debugger. The raw output and the computed summary are in
+Measured with the firmware of commit 935dead, before the fault handling was added. Everything here was read from the running chip over the debugger. The raw output and the computed summary are in
 [`docs/stm32_rc_proof.txt`](docs/stm32_rc_proof.txt).
 
 | Target | Measured on PA3 | PWM duty used | Ideal duty (target / 3.3) |
@@ -259,7 +325,8 @@ Everything here was read from the running chip over the debugger. The raw output
   2.0 V). Each time the voltage was inside 0.05 V of the new target 33 to 35 ms after the step and stayed there;
   it went at most 0.013 to 0.016 V past the target.
 - **Limit and indicator.** With an unreachable target of 5 V the duty went to 100 %, the node sat at 3.318 V,
-  `ok` became 0 and the LED went dark. Back at 2.0 V the LED lit again (seen by eye).
+  `ok` became 0 and the LED went dark. Back at 2.0 V the LED lit again (seen by eye). With the fault handling
+  added afterwards, an unreachable target raises a fault after 200 ms instead; see the fault test below.
 - **Timing.** One tick (two ADC conversions, the calibration, the control task in software doubles, two PWM
   updates) took at most 4550 of the 16000 cycles in 1 ms. No tick ran over 1 ms in the 697 s since the last reset.
 - **Reference.** The internal reference read 1491 to 1492 counts, which puts VREF+ at about 3.32 V.
@@ -273,6 +340,25 @@ What this does not show: it is one board and one afternoon, on a 3.3 V RC circui
 voltages were measured by the chip's own ADC, calibrated against its internal reference; no multimeter or
 oscilloscope confirmed them.
 
+### Results: fault test
+
+Firmware built from `rc.tempo` with the fault `loop_open`. The raw output and the computed summary are in
+[`docs/stm32_fault_proof.txt`](docs/stm32_fault_proof.txt).
+
+- **Unreachable target, timed.** The debugger wrote a target of 5 V while the trace was running. The voltage went
+  to 3.31 to 3.32 V with the duty at 100 % and stayed there. 199 ms after the first sample that left 2.0 V it
+  started to fall (3.318 V, then 2.785 V one tick later) and was below 0.05 V 29 ms after that. The chip then
+  reported `FAULT loop_open: active since tick 21408`, `drive` = 0 and `ok` = 0.
+- **Latched.** With the target back at 2.0 V the fault stayed active and the output stayed off. A restart cleared it.
+- **Measuring wire pulled by hand.** The LED went dark, and the chip reported the fault (tick 230362) and
+  `drive` = 0 while the open pin read 0.85 V. With the wire plugged back the pin read the real 0.004 V, the fault
+  was still active and the LED stayed dark. After the RST button the loop ran again at 2.000 V with the LED on.
+- **Cost.** The longest tick went from 4550 to 4634 cycles.
+
+Not explained: in the timed trace the two samples after the debugger write read 1.786 and 1.893 V before the
+rise. A loose contact on the breadboard showed up a few minutes later and is the likely cause; this was not
+established. The reaction time of the test by hand was not measured; only the timed test has a trace.
+
 ### Bring-up notes
 
 - The firmware that came on the board did not answer on SWD while it ran ("Unable to get core ID"). Tying BOOT0
@@ -284,7 +370,8 @@ oscilloscope confirmed them.
 - The first capacitor was marked 10 (10 pF) instead of 104 (0.1 uF). The loop still held the target, but on an
   unsmoothed reading: 81 % duty for 2.0 V and jumps of up to 0.38 V within 1 ms.
 - When the measuring wire came loose, the pin floated at about 1.07 V and the controller drove the output to
-  100 % and kept it there. Nothing detected it. This is the first item of the roadmap.
+  100 % and kept it there. Nothing detected it. The fault handling was added because of this and is tested
+  above with the same wire.
 - Pausing SysTick from the debugger leaves the core asleep in `wfi`; the debugger then loses the chip until a
   reset. A flash erase failed twice and worked on the next attempt.
 
@@ -293,7 +380,8 @@ oscilloscope confirmed them.
 - On the desktop: simulated time and simulated CAN, not real-time.
 - On the chip: one board family, the 16 MHz internal clock, ADC inputs on PA1..PA7 and PWM outputs on
   PA8..PA11 only. CAN frames are packed into memory and never leave the chip.
-- No fault handling: a disconnected input or a stuck output is not detected, and there is no watchdog.
+- Fault handling covers only what the script declares. There is no watchdog, a fault is cleared only by a
+  restart, and faults are not stored across a reset.
 - No preemption: a running entry is never interrupted by another, so everything must fit into one 1 ms tick.
 - The deadline check is a measurement after the fact (a miss is counted when an entry has already finished);
   nothing stops an entry that runs too long. On the desktop the cycle counter includes OS interruptions.
@@ -305,40 +393,49 @@ oscilloscope confirmed them.
 
 The order I would build it in. Every step has a test that can run on the breadboard above.
 
-1. **Faults and a safe state in the language.** The loose wire in the hardware test is the case to solve: the
-   controller pushed 100 % into an open circuit and nothing noticed. Planned: a duration operator on conditions
-   (`when err_abs > 0.2 for 200 ms:`), named faults, a safe value per output that the kernel applies while a
-   fault is active (`output drive: pwm PA8 safe 0`), an optional valid range per input, the hardware watchdog fed
-   by the kernel, and a fault list with the tick of first occurrence. Done when pulling the measuring wire
-   switches the output off within the stated time and the fault can be read from the chip.
-2. **Scenario tests that run on the laptop and on the chip.** The step tests above were typed by hand. Planned:
+1. **Faults and a safe state in the language.** Done on 2026-12-02, see "Results: fault test": the duration
+   operator, named latched faults with the tick of first occurrence, and a safe value per output. Still open from
+   this step: the hardware watchdog (first check that it does not block flashing over a debug connection without
+   a reset line), a valid range per input as a shorthand, faults readable in expressions, a deliberate way to
+   clear a fault, and fault storage that survives a reset.
+2. **A knob, a button and a serial line.** A potentiometer on a second ADC input as the target (the language
+   already allows it), a button as a digital input to acknowledge a fault, and text output of signals and faults
+   over a serial line to a USB adapter, so the chip can be watched without the debugger. Done when the loop is
+   operated by hand while the laptop only listens.
+3. **Scenario tests that run on the laptop and on the chip.** The step tests above were typed by hand. Planned:
    `scenario` blocks in the script (set a signal at a time, expect a condition at a time), run by one command on
-   the Python backend, on the JIT with the sim tasks and on the chip through the debugger, with a report of the
-   difference between the simulated and the measured trace. Done when one command reproduces
-   `docs/stm32_rc_proof.txt` and fails if the chip leaves the expected band. The 5.4 ms against 10 ms mismatch
+   the Python backend, on the JIT with the sim tasks and on the chip, with a report of the difference between the
+   simulated and the measured trace. Done when one command reproduces `docs/stm32_rc_proof.txt` and
+   `docs/stm32_fault_proof.txt` and fails if the chip leaves the expected band. The 5.4 ms against 10 ms mismatch
    above is what such a report should show.
-3. **Timing checked before flashing.** Every task has a bounded run time by construction, and the chip already
-   measures each tick. Planned: measure every entry separately on the chip, keep its worst case, refuse to build
-   when the worst cases of one tick do not fit the period, and treat a budget miss on the chip as a fault.
-   Done when a script that cannot meet 1 ms is rejected with the numbers.
-4. **Real CAN.** Planned: the chip's CAN controller in loop-back mode first (no extra hardware), then a
-   transceiver and a second node on the bus; export of the frame layout as a DBC file so standard tools can
-   decode it; CAN signals as inputs with a timeout that raises a fault. A real bus needs the board's crystal
-   instead of the internal clock.
-5. **Speed on the chip.** Adding the second ADC conversion and the calibration raised the tick from about 2600 to
+4. **Timing checked before flashing, and measured from outside.** Every task has a bounded run time by
+   construction, and the chip already measures each tick. Planned: measure every entry separately on the chip,
+   keep its worst case, refuse to build when the worst cases of one tick do not fit the period, and treat a budget
+   miss on the chip as a fault. A logic analyzer on the PWM pin and on a pin toggled every tick gives tick jitter
+   and reaction times without relying on the counters inside the chip. Done when a script that cannot meet 1 ms
+   is rejected with the numbers.
+5. **Real CAN.** Planned: the CAN controller of the chip in loop-back mode first, then a transceiver and a second
+   node on the bus; export of the frame layout as a DBC file so standard tools can decode it; CAN signals as
+   inputs with a timeout that raises a fault. A real bus needs the crystal on the board instead of the internal
+   clock.
+6. **Speed on the chip.** Adding the second ADC conversion and the calibration raised the tick from about 2600 to
    about 4550 cycles, and the arithmetic is software doubles. Planned: a single-precision type (`f32`) so the
-   chip's floating-point unit does the work, with the reference backend rounding the same way; conversions
+   floating-point unit of the chip does the work, with the reference backend rounding the same way; conversions
    started by a timer instead of waited for in the tick; the 168 MHz clock.
-6. **More language for real control code.** Lookup tables with interpolation, state machines, pure functions,
+7. **More language for real control code.** Lookup tables with interpolation, state machines, pure functions,
    integer and fixed-point types, physical units checked at compile time.
-7. **Preemption when one tick is not enough.** Fixed-priority preemption with inputs latched at release and
+8. **A real actuator.** A motor through a motor driver with its own supply, and a speed measurement as the input.
+   It is the first load that a wrong output can damage, so it comes after the faults, the watchdog and the
+   timing check.
+9. **Preemption when one tick is not enough.** Fixed-priority preemption with inputs latched at release and
    outputs published at the deadline (logical execution time, as in the Giotto language), so that results stay
    identical on the laptop and on the chip.
-8. **From requirement to script.** The long-term idea: a person states the behaviour and the acceptance
-   scenarios, a language model drafts the Tempo script, and steps 1 to 3 decide whether it is accepted. It always
-   terminates by construction, it must fit its time budget, and it must pass the scenarios in simulation and on
-   the hardware. Specification, scenarios, hardware and the safety argument stay with people. The restrictions
-   of the language are what make generated code checkable.
+10. **From requirement to script.** The long-term idea: a person states the behaviour and the acceptance
+    scenarios, a language model drafts the Tempo script, and the fault rules, the scenario tests and the timing
+    check (steps 1, 3 and 4) decide whether it is accepted. It always terminates by construction, it must fit its
+    time budget, and it must pass the scenarios in simulation and on the hardware. Specification, scenarios,
+    hardware and the safety argument stay with people. The restrictions of the language are what make generated
+    code checkable.
 
 Related work: time-triggered and synchronous languages (Giotto, Lustre and SCADE), model-based code generators
 (Simulink with Embedded Coder) and the cyclic languages of IEC 61131-3 already do this kind of thing in industry.

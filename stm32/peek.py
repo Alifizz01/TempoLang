@@ -36,6 +36,10 @@ def show(mem):
         if n.startswith("S_"):
             v = get(mem, n, "<d" if s["kind"].startswith("f64") else "<q")
             print(f"  {n[2:]:10s} = {v:.6g}   ({s['kind']})")
+    for n, s in sym.items():
+        if n.startswith("F_"):
+            v = get(mem, n, "<q")
+            print(f"  fault {n[2:]}: not active" if v < 0 else f"  FAULT {n[2:]}: active since tick {v}")
     print(f"  tick = {get(mem, 'tick', '<q')}, last tick {get(mem, 'tempo_last_cycles', '<I')} cycles, "
           f"max {get(mem, 'tempo_max_cycles', '<I')} cycles (1 ms = 16000), over 1 ms: {get(mem, 'tempo_over_1ms', '<I')}")
     if "tempo_vref_raw" in sym:
@@ -46,7 +50,7 @@ def show(mem):
 if "--step" in sys.argv:
     lo, hi = struct.unpack("<II", struct.pack("<d", float(sys.argv[sys.argv.index("--step") + 1])))
     # arm the trace first, then change the target: the trace then starts before the step
-    cli("-w32", hex(addr("tempo_trace_arm")), hex(int(time.time()) & 0xFFFFFFF | 1), "-w32", hex(addr("S_target")), f"0x{lo:08X}", f"0x{hi:08X}")
+    cli("-w32", hex(addr("tempo_trace_arm")), hex(int(time.time() * 1000) % 0x7FFFFFF0 + 1), "-w32", hex(addr("S_target")), f"0x{lo:08X}", f"0x{hi:08X}")
     time.sleep(0.6)
     mem = ram()
     n = get(mem, "tempo_trace_n", "<I")
