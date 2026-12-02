@@ -19,10 +19,14 @@ Language in one screen (see demo.tempo):
         when EXPR: ... else: ...                 branch
         repeat N: ...                            loop with a FIXED count (always terminates)
     can 0xID every N ms [offset M ms]: sig as u16 scale 0.25, sig as u8    pack signals into a CAN frame
+    input NAME: adc PA1..PA7                     read-only f64 signal, volts 0..3.3 (STM32 ADC1; a plain signal on the host)
+    output NAME: pwm PA8..PA11                   f64 signal, duty 0..1, applied to TIM1 after the tasks (plain signal on the host)
+    every N ms [offset M ms] sim task NAME:      host-only task (models the outside world, may write inputs); not in the cortex-m4 object
 There is no while loop, no recursion and no heap, so every task has a bounded run time.
 
-Prototype limits: runs hosted on a desktop OS (simulated time, simulated CAN), not on a
-microcontroller. All arithmetic is 64-bit float; integer signals convert on write.
+Prototype limits: on a desktop OS time and CAN are simulated. On a microcontroller it has
+run on one board family only (STM32F405/F407, see stm32/ and the README); CAN frames stay in
+memory there. All arithmetic is 64-bit float; integer signals convert on write.
 """
 import ast, ctypes, os, re, shutil, subprocess, sys, time
 
@@ -36,7 +40,8 @@ def parse(src):
         text = raw.split("#", 1)[0].rstrip()
         if text.strip():
             lines.append((len(text) - len(text.lstrip()), text.strip(), no))
-    prog = {"signals": {}, "tasks": [], "can": []}
+    prog = {"signals": {}, "tasks": [], "can": [], "inputs": {}, "outputs": {}, "sim": set()}
+    sim, normal_writes = False, []              # normal_writes: (signal, line) set by non-sim tasks, checked against inputs at the end
 
     def expr(text, no):
         try:
@@ -69,6 +74,8 @@ def parse(src):
             if m := re.fullmatch(r"let (\w+) = (.+)", t):
                 body.append(("let", m[1], expr(m[2], no)))
             elif m := re.fullmatch(r"(\w+) = (.+)", t):
+                if not sim:
+                    normal_writes.append((m[1], no))
                 body.append(("set", m[1], expr(m[2], no)))
             else:
                 raise SyntaxError(f"line {no}: do not understand '{t}'")
@@ -85,10 +92,28 @@ def parse(src):
                 raise SyntaxError(f"line {no}: unknown type '{m[2]}'")
             prog["signals"][m[1]] = (m[2], float(ast.literal_eval(m[3])))
             i += 1
-        elif m := re.fullmatch(r"every (\d+) ms(?: offset (\d+) ms)?(?: budget (\d+(?:\.\d*)?|\.\d+) us)? task (\w+):", t):
+        elif m := re.fullmatch(r"(input|output) (\w+): (\w+) (\w+)", t):
+            kind, name, mode, pin = m.groups()
+            if mode != ("adc" if kind == "input" else "pwm"):
+                raise SyntaxError(f"line {no}: an {kind} is '{'adc PA1..PA7' if kind == 'input' else 'pwm PA8..PA11'}', not '{mode}'")
+            n = int(pin[2:]) if re.fullmatch(r"PA\d+", pin) else -1
+            if pin == "PA0":
+                raise SyntaxError(f"line {no}: PA0 is the board's button; adc pins are PA1..PA7")
+            if n not in (range(1, 8) if kind == "input" else range(8, 12)):
+                raise SyntaxError(f"line {no}: {mode} supports {'PA1..PA7' if kind == 'input' else 'PA8..PA11'}, not '{pin}'")
+            if name in prog["signals"]:
+                raise SyntaxError(f"line {no}: '{name}' is already declared")
+            prog["signals"][name] = ("f64", 0.0)
+            prog[kind + "s"][name] = n
+            i += 1
+        elif m := re.fullmatch(r"every (\d+) ms(?: offset (\d+) ms)?(?: budget (\d+(?:\.\d*)?|\.\d+) us)?( sim)? task (\w+):", t):
             sched = timing(m[1], m[2], m[3], no)
+            sim = bool(m[4])
             body, i = block(i + 1, lines[i + 1][0])
-            prog["tasks"].append((*sched, m[4], body))
+            prog["tasks"].append((*sched, m[5], body))
+            if sim:
+                prog["sim"].add(m[5])
+            sim = False
         elif m := re.fullmatch(r"can (0x[0-9A-Fa-f]+) every (\d+) ms(?: offset (\d+) ms)?: (.+)", t):
             sched = timing(m[2], m[3], None, no)
             fields, bits = [], 0
@@ -104,6 +129,9 @@ def parse(src):
             i += 1
         else:
             raise SyntaxError(f"line {no}: do not understand '{t}'")
+    for name, no in normal_writes:
+        if name in prog["inputs"]:
+            raise SyntaxError(f"line {no}: input '{name}' is read-only in a normal task (only a sim task may write it)")
     prog["tasks"].sort(key=lambda t: t[0])      # rate-monotonic: shortest period runs first
     return prog
 
@@ -241,6 +269,8 @@ class JitBackend:
         void = ir.FunctionType(ir.VoidType(), [])
         calls = []                                  # schedule entries: (label, period, offset, budget us, function)
         for period, off, bud, name, body in prog["tasks"]:
+            if arm and name in prog["sim"]:         # sim tasks exist on the host only
+                continue
             fn = ir.Function(mod, void, "task_" + name)
             fn.linkage = "internal"
             b = ir.IRBuilder(fn.append_basic_block("entry"))

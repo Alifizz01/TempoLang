@@ -9,7 +9,8 @@ python tempo.py demo.tempo --bench               # JIT vs Python backend vs hand
 python tempo.py demo.tempo --stats               # per-entry run time and budget misses
 python tempo.py demo.tempo --rt [SECONDS]        # soft real time: tick once per ms of wall clock (default 2 s)
 python tempo.py demo.tempo --emit build/demo.o   # write a native object file (ahead of time)
-python test_tempo.py                          # tests
+python test_tempo.py                             # tests
+python stm32/build.py rc.tempo                   # firmware image for an STM32F405/F407 (see "Hardware test")
 ```
 
 `--ms N` sets the number of 1 ms ticks (default 60000). `--py` runs the Python backend only.
@@ -19,9 +20,11 @@ if none is found.
 
 ## Scope
 
-This is a prototype. It runs hosted on a desktop operating system with simulated time and
-a simulated CAN bus. It has not run on a microcontroller, it is not real-time, and it is
-not safety-certified or AUTOSAR-compliant.
+This is a prototype. It runs in two places: on a desktop (JIT, simulated time, simulated CAN
+bus) and with no operating system on one microcontroller board, an STM32F405/F407. On the chip
+the 1 ms tick comes from a hardware timer and ADC inputs and PWM outputs are real pins; CAN
+frames are still only packed into memory. It has been tested on that one board (see "Hardware
+test: setup and proof"). It is not safety-certified and not AUTOSAR-compliant.
 
 ## The idea
 
@@ -144,7 +147,13 @@ and short tasks; the demo does not show them.
 
 `demo.cpp` is the hand-written C++ version of `demo.tempo`; `test_tempo.py` holds the checks
 (JIT equals Python in one run and in uneven chunks, offsets, budgets, nesting, profiled
-kernel, budget 0, parser errors).
+kernel, budget 0, parser errors, inputs and outputs, the sim task).
+
+`stm32/` holds the microcontroller part: `startup.c` (vector table, timer interrupt), `link.ld`,
+`build.py` (object file, generated pin code, link), `verify.py` (compare the chip's memory with
+the laptop result) and `peek.py` (read live signals, change the target, read a trace).
+`rc.tempo` is the script for the hardware loop, and `docs/` holds the photo and the raw
+measurements of the hardware test.
 
 ## Running on an STM32
 
@@ -170,16 +179,168 @@ Measured once on an STM32F405/F407 board (device ID 0x413, 16 MHz internal clock
 system), flashed over ST-Link: after 60000 ticks every signal, the tick counter, the CAN bytes and
 the frame count were bit for bit the same as on the laptop JIT. One tick took at most 7361 CPU
 cycles (0.46 ms of the 1 ms period), and no tick ran over 1 ms. The tick is slow because doubles
-are computed in software on this chip. Nothing is connected to the pins: the vehicle is still a
-formula and no CAN frame leaves the chip.
+are computed in software on this chip. In this first test nothing was connected to the pins: the
+vehicle is a formula and no CAN frame leaves the chip. The test with real pins is described below.
 
-## Limits and next steps
+## Inputs, outputs and the RC loop
 
-- Hosted on a desktop OS: simulated time, simulated CAN, no preemption (a running entry is
-  never interrupted by another), not real-time, not certified.
-- Deadline check is a measurement after the fact (a miss is counted when an entry has
-  already finished); nothing stops an entry that runs too long.
-- Budget misses are measured with the cycle counter, which includes OS interruptions.
-- All arithmetic is 64-bit float; integer signals convert when written.
-- Tasks cannot call each other; there are no arrays or structs.
-- A real control unit needs more than the STM32 build above (clock tree, real CAN driver, watchdog).
+Three lines connect a script to pins (supported on the STM32F405/F407 build; plain signals on the host):
+
+```
+input NAME: adc PA3                  # read-only f64, volts 0..3.3
+output NAME: pwm PA8                 # f64, duty 0..1
+every 1 ms sim task NAME:            # host only, may write inputs
+```
+
+- `input ... adc PA1..PA7`: ADC1 channel = pin number, 12 bit, 480 sample cycles. Each tick the firmware also
+  converts the internal 1.21 V reference (channel 17) and scales the reading with it and the factory value
+  VREFINT_CAL, so a VREF+ that is not exactly 3.3 V cancels out. The kernel reads every input before the tasks
+  of each tick. A normal task that writes an input is a parse error. PA0 is rejected (the board's button).
+- `output ... pwm PA8..PA11`: TIM1 channels 1 to 4, alternate function 1, 16 kHz (16 MHz, ARR 999).
+  Tasks can read and write it; after the tasks of each tick the duty is clamped to 0..1 and written to the
+  timer (the signal itself is not altered).
+- `every N ms [offset M ms] sim task NAME:` exists only on the host backends (JIT and Python) and is left out of
+  the cortex-m4 object. It models the outside world so the same script runs on the laptop. Ordering stays by
+  period, stable.
+- Any other pin or mode is a `SyntaxError` with the line number. On the host, inputs and outputs start at 0.
+
+`rc.tempo` is the first closed loop: an integral controller drives PA8 so that the voltage measured on PA3
+reaches the signal `target` (2.0 V at start). PA10 is an indicator output that is fully on while the voltage is
+within 0.05 V of the target. `python tempo.py rc.tempo --ms 2000` runs it on the laptop with the sim task `rc`
+standing in for the circuit (volts within 0.01 of 2.0 after 2000 ticks, checked in `test_tempo.py`); on the chip
+the sim task is absent and the real pins are used.
+
+`python stm32/build.py rc.tempo` generates `build/tempo_io.c` (clock enables, pin modes by read-modify-write on the
+used pins only, TIM1, ADC1 with a bounded wait, and the read and write functions). A script with I/O runs without
+a tick limit and gets no expected json. Its `build/tempo_stm32_symbols.json` also lists a trace of the first input:
+`tempo_trace` (256 floats, one per tick), restarted whenever the debugger writes a new value to `tempo_trace_arm`,
+with `tempo_trace_n` the number stored (256 = finished), and the last raw ADC readings (`tempo_vref_raw`,
+`tempo_adc_raw`). `stm32/peek.py` reads all of it from the running chip.
+
+## Hardware test: setup and proof
+
+![The test setup: STM32F4 board, ST-Link V2 and the RC circuit on a breadboard, indicator LED lit](docs/stm32_rc_setup.jpg)
+
+Photo of the test on 2026-12-02 (cropped, background blurred). The board (left) runs `rc.tempo` with no operating system. On the breadboard are
+the resistor and the capacitor it controls and the indicator LED, which is lit because the script reports that the
+voltage is on target. The ST-Link V2 (top) is only used to flash the chip and to read its memory while it runs.
+
+### Setup
+
+| Part | Used in the test |
+|---|---|
+| Board | STM32F4 board with a 100-pin chip (silk screen "STM32F4XX"). The ST-Link reports device ID 0x413 (STM32F405/F407 family), 1 MB flash. Powered over USB-C. |
+| Debugger | ST-Link V2 (firmware V2J46S7) on the SWD header: GND, SWDIO, SWCLK, at 100 kHz. |
+| Circuit | PA8 -> resistor -> node. Node -> 0.1 uF (marked 104) -> GND. Node -> PA3. PA10 -> 330 Ohm -> LED -> GND. |
+| Software | Windows 11, Python 3.13, llvmlite 0.50, STM32CubeIDE 2.0.0 for `arm-none-eabi-gcc` and `STM32_Programmer_CLI` (v2.21.0). |
+
+The resistor was meant to be 100 kOhm (time constant 10 ms with 0.1 uF). Its value on the breadboard was not
+measured, and the traces below say the real time constant is about 5.4 ms.
+
+```
+python stm32/build.py rc.tempo
+STM32_Programmer_CLI -c port=SWD freq=100 mode=HOTPLUG -halt -w build/tempo_stm32.bin 0x08000000 -v -rst
+python stm32/peek.py <STM32_Programmer_CLI.exe> build               # live signals, the chip keeps running
+python stm32/peek.py <STM32_Programmer_CLI.exe> build --step 1.0    # write `target`, read back a 256 ms trace
+```
+
+### Results
+
+Everything here was read from the running chip over the debugger. The raw output and the computed summary are in
+[`docs/stm32_rc_proof.txt`](docs/stm32_rc_proof.txt).
+
+| Target | Measured on PA3 | PWM duty used | Ideal duty (target / 3.3) |
+|---|---|---|---|
+| 1.0 V | 1.000 V | 30.19 % | 30.30 % |
+| 2.0 V | 2.000 V | 60.40 % | 60.61 % |
+| 2.5 V | 2.505 V | 75.48 % | 75.76 % |
+
+- **Steps.** The target was changed while the chip ran (2.0 to 1.0 V, 1.0 to 2.5 V, and from saturation back to
+  2.0 V). Each time the voltage was inside 0.05 V of the new target 33 to 35 ms after the step and stayed there;
+  it went at most 0.013 to 0.016 V past the target.
+- **Limit and indicator.** With an unreachable target of 5 V the duty went to 100 %, the node sat at 3.318 V,
+  `ok` became 0 and the LED went dark. Back at 2.0 V the LED lit again (seen by eye).
+- **Timing.** One tick (two ADC conversions, the calibration, the control task in software doubles, two PWM
+  updates) took at most 4550 of the 16000 cycles in 1 ms. No tick ran over 1 ms in the 697 s since the last reset.
+- **Reference.** The internal reference read 1491 to 1492 counts, which puts VREF+ at about 3.32 V.
+- **Model against chip.** The laptop model in `rc.tempo` uses a per-tick factor of 0.1 (10 ms). It predicts about
+  8 % overshoot and differs from the recorded traces by 43 to 63 mV rms; the chip showed about 1 % overshoot.
+  With the factor fitted to the traces (0.165 to 0.175, a time constant of 5.2 to 5.5 ms) the same model follows
+  all three recorded steps within 2.3 to 4.1 mV rms. The structure of the model fits the hardware; the part
+  values on the breadboard do not match the nominal ones.
+
+What this does not show: it is one board and one afternoon, on a 3.3 V RC circuit and not on an actuator. All
+voltages were measured by the chip's own ADC, calibrated against its internal reference; no multimeter or
+oscilloscope confirmed them.
+
+### Bring-up notes
+
+- The firmware that came on the board did not answer on SWD while it ran ("Unable to get core ID"). Tying BOOT0
+  to 3V3 and pressing reset starts the system bootloader, which does. The old firmware (1268 bytes used) was
+  read out as a backup before flashing; it is not in this repository.
+- The pin labels on the two-row headers are easy to misread, and photos did not settle it. The pins were found
+  electrically: one pin driven high from the debugger, an LED with its 330 Ohm resistor as the tester. PA1 could
+  not be found that way, so the measurement moved to PA3.
+- The first capacitor was marked 10 (10 pF) instead of 104 (0.1 uF). The loop still held the target, but on an
+  unsmoothed reading: 81 % duty for 2.0 V and jumps of up to 0.38 V within 1 ms.
+- When the measuring wire came loose, the pin floated at about 1.07 V and the controller drove the output to
+  100 % and kept it there. Nothing detected it. This is the first item of the roadmap.
+- Pausing SysTick from the debugger leaves the core asleep in `wfi`; the debugger then loses the chip until a
+  reset. A flash erase failed twice and worked on the next attempt.
+
+## Limits
+
+- On the desktop: simulated time and simulated CAN, not real-time.
+- On the chip: one board family, the 16 MHz internal clock, ADC inputs on PA1..PA7 and PWM outputs on
+  PA8..PA11 only. CAN frames are packed into memory and never leave the chip.
+- No fault handling: a disconnected input or a stuck output is not detected, and there is no watchdog.
+- No preemption: a running entry is never interrupted by another, so everything must fit into one 1 ms tick.
+- The deadline check is a measurement after the fact (a miss is counted when an entry has already finished);
+  nothing stops an entry that runs too long. On the desktop the cycle counter includes OS interruptions.
+- All arithmetic is 64-bit float, computed in software on the chip; integer signals convert when written.
+- Tasks cannot call each other; there are no arrays, structs, lookup tables or state machines.
+- Not safety-certified and not AUTOSAR-compliant. LLVM, llvmlite and Python are not qualified tools.
+
+## Roadmap
+
+The order I would build it in. Every step has a test that can run on the breadboard above.
+
+1. **Faults and a safe state in the language.** The loose wire in the hardware test is the case to solve: the
+   controller pushed 100 % into an open circuit and nothing noticed. Planned: a duration operator on conditions
+   (`when err_abs > 0.2 for 200 ms:`), named faults, a safe value per output that the kernel applies while a
+   fault is active (`output drive: pwm PA8 safe 0`), an optional valid range per input, the hardware watchdog fed
+   by the kernel, and a fault list with the tick of first occurrence. Done when pulling the measuring wire
+   switches the output off within the stated time and the fault can be read from the chip.
+2. **Scenario tests that run on the laptop and on the chip.** The step tests above were typed by hand. Planned:
+   `scenario` blocks in the script (set a signal at a time, expect a condition at a time), run by one command on
+   the Python backend, on the JIT with the sim tasks and on the chip through the debugger, with a report of the
+   difference between the simulated and the measured trace. Done when one command reproduces
+   `docs/stm32_rc_proof.txt` and fails if the chip leaves the expected band. The 5.4 ms against 10 ms mismatch
+   above is what such a report should show.
+3. **Timing checked before flashing.** Every task has a bounded run time by construction, and the chip already
+   measures each tick. Planned: measure every entry separately on the chip, keep its worst case, refuse to build
+   when the worst cases of one tick do not fit the period, and treat a budget miss on the chip as a fault.
+   Done when a script that cannot meet 1 ms is rejected with the numbers.
+4. **Real CAN.** Planned: the chip's CAN controller in loop-back mode first (no extra hardware), then a
+   transceiver and a second node on the bus; export of the frame layout as a DBC file so standard tools can
+   decode it; CAN signals as inputs with a timeout that raises a fault. A real bus needs the board's crystal
+   instead of the internal clock.
+5. **Speed on the chip.** Adding the second ADC conversion and the calibration raised the tick from about 2600 to
+   about 4550 cycles, and the arithmetic is software doubles. Planned: a single-precision type (`f32`) so the
+   chip's floating-point unit does the work, with the reference backend rounding the same way; conversions
+   started by a timer instead of waited for in the tick; the 168 MHz clock.
+6. **More language for real control code.** Lookup tables with interpolation, state machines, pure functions,
+   integer and fixed-point types, physical units checked at compile time.
+7. **Preemption when one tick is not enough.** Fixed-priority preemption with inputs latched at release and
+   outputs published at the deadline (logical execution time, as in the Giotto language), so that results stay
+   identical on the laptop and on the chip.
+8. **From requirement to script.** The long-term idea: a person states the behaviour and the acceptance
+   scenarios, a language model drafts the Tempo script, and steps 1 to 3 decide whether it is accepted. It always
+   terminates by construction, it must fit its time budget, and it must pass the scenarios in simulation and on
+   the hardware. Specification, scenarios, hardware and the safety argument stay with people. The restrictions
+   of the language are what make generated code checkable.
+
+Related work: time-triggered and synchronous languages (Giotto, Lustre and SCADE), model-based code generators
+(Simulink with Embedded Coder) and the cyclic languages of IEC 61131-3 already do this kind of thing in industry.
+Tempo is a small textual take on the same idea, in which one script runs on a reference interpreter, on a JIT
+and on the target, and the three are compared against each other.

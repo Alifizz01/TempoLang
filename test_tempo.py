@@ -89,4 +89,31 @@ else:
     o = open(os.path.join(HERE, "build", "test_m4.o"), "rb").read()
     assert o[:4] == b"ELF" and o[18] == 40 and b"tempo_tick" in o, "not an ARM object defining tempo_tick"
 
+# (g) rc.tempo: I/O signals, sim task, restrictions
+RC = parse(open(os.path.join(HERE, "rc.tempo"), encoding="utf-8").read())
+assert RC["inputs"] == {"volts": 3} and RC["outputs"] == {"drive": 8, "ok": 10} and RC["sim"] == {"rc"}
+j = same(RC, [2000])
+assert abs(j.signals()["volts"] - 2.0) < 0.01, j.signals()
+assert j.signals()["ok"] == 1.0
+same(RC, [1, 1999])
+HEAD = "input volts: adc PA1\nsignal x: f64 = 0\n"
+for bad, word in ((HEAD + "every 1 ms task t:\n    volts = 1\n", "read-only"), ("input v: adc PA0\n", "button"), ("output d: pwm PA5\n", "PA8..PA11"),
+                  ("input v: pwm PA8\n", "adc"), ("output d: pwm PA12\n", "PA8..PA11")):
+    try:
+        parse(bad)
+    except SyntaxError as e:
+        assert word in str(e), e
+    else:
+        raise AssertionError("accepted: " + bad)
+parse(HEAD + "every 1 ms sim task t:\n    volts = 1\n")                    # a sim task may write an input
+try:
+    JitBackend(RC, os.path.join(HERE, "build", "test_rc_m4.o"), "cortex-m4")
+except RuntimeError as e:
+    print("skipping cortex-m4 rc test:", e)
+else:
+    o = open(os.path.join(HERE, "build", "test_rc_m4.o"), "rb").read()
+    assert b"tempo_tick" in o and b"task_rc" not in o
+    JitBackend({**RC, "sim": set()}, os.path.join(HERE, "build", "test_rc_m4_all.o"), "cortex-m4")
+    assert o != open(os.path.join(HERE, "build", "test_rc_m4_all.o"), "rb").read(), "sim task not left out"
+
 print("all tests passed")

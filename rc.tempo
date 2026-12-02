@@ -1,0 +1,21 @@
+# rc.tempo : closed loop on a real RC circuit (STM32F405/F407 board).
+# Wiring:  PA8 (PWM) -> 100 kOhm -> node -> 0.1 uF to GND;  node also to PA3 (ADC).  Time constant 10 ms.
+# On the test breadboard the recorded steps fit a time constant of about 5.4 ms (factor 0.17 in the sim task
+# instead of 0.1); the sim task keeps the nominal value. See docs/stm32_rc_proof.txt.
+# Indicator LED:  PA10 -> 330 Ohm -> LED -> GND  (fully on while the node is within 0.05 V of the target).
+# On the laptop the sim task plays the RC circuit; on the chip it is left out and the pins are real.
+# Run:  python tempo.py rc.tempo --ms 2000
+
+input volts: adc PA3             # node voltage, 0..3.3 V
+output drive: pwm PA8            # PWM duty, 0..1
+output ok: pwm PA10              # LED: 1 while |target - volts| < 0.05, else 0
+signal target: f64 = 2.0         # wanted node voltage, V
+signal err_abs: f64 = 0          # |target - volts|, read it to see the loop settle
+
+every 1 ms task control:
+    err_abs = abs(target - volts)
+    ok = err_abs < 0.05
+    drive = clamp(drive + 0.02 * (target - volts), 0, 1)
+
+every 1 ms sim task rc:
+    volts = volts + (3.3 * clamp(drive, 0, 1) - volts) * 0.1
