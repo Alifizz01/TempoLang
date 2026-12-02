@@ -1,27 +1,30 @@
-"""Takt: a prototype automotive language with a built-in cyclic kernel.
+"""Tempo: a prototype automotive language with a built-in cyclic kernel.
 
-Run a script directly, no build step:   python takt.py demo.tk
-Compare with plain interpretation:      python takt.py demo.tk --bench
+Run a script directly, no build step:   python tempo.py demo.tempo
+Compare with plain interpretation, C++:  python tempo.py demo.tempo --bench
+Per-entry timing / soft real time:       python tempo.py demo.tempo --stats | --rt [SECONDS]
+Native object file (ahead of time):      python tempo.py demo.tempo --emit build/demo.o
+STM32 object (Cortex-M4, soft float):    python tempo.py demo.tempo --emit build/m4.o --target cortex-m4
 
 How it gets its speed: the script is turned into LLVM machine code in memory when it is
 loaded (a JIT, via llvmlite). There is no compiler to install and no file to build.
 The same program can also run on a plain Python backend, used as the reference to check
 that the machine code computes exactly the same values.
 
-Language in one screen (see demo.tk):
+Language in one screen (see demo.tempo):
     signal NAME: f64|i32|u8|u16|bool = VALUE     a global, fixed-size value
-    every N ms task NAME:                        a task the kernel runs every N ms
+    every N ms [offset M ms] [budget U us] task NAME:   a task, runs when tick % N == M (M < N)
         let X = EXPR                             task-local value
         NAME = EXPR                              write a signal or a local
         when EXPR: ... else: ...                 branch
         repeat N: ...                            loop with a FIXED count (always terminates)
-    can 0xID every N ms: sig as u16 scale 0.25, sig as u8    pack signals into a CAN frame
+    can 0xID every N ms [offset M ms]: sig as u16 scale 0.25, sig as u8    pack signals into a CAN frame
 There is no while loop, no recursion and no heap, so every task has a bounded run time.
 
 Prototype limits: runs hosted on a desktop OS (simulated time, simulated CAN), not on a
 microcontroller. All arithmetic is 64-bit float; integer signals convert on write.
 """
-import ast, ctypes, re, sys, time
+import ast, ctypes, os, re, shutil, subprocess, sys, time
 
 TYPES = {"f64": None, "i32": None, "u8": 0xFF, "u16": 0xFFFF, "bool": None}
 
@@ -40,6 +43,12 @@ def parse(src):
             return ast.parse(text, mode="eval").body
         except SyntaxError:
             raise SyntaxError(f"line {no}: cannot read expression '{text}'")
+
+    def timing(period, offset, budget, no):     # -> (period ms, offset ms, budget us); budget defaults to the period
+        period, offset = int(period), int(offset or 0)
+        if offset >= period:
+            raise SyntaxError(f"line {no}: offset {offset} ms must be smaller than the period {period} ms")
+        return period, offset, float(budget) if budget else period * 1000.0
 
     def block(i, indent):
         body = []
@@ -76,12 +85,14 @@ def parse(src):
                 raise SyntaxError(f"line {no}: unknown type '{m[2]}'")
             prog["signals"][m[1]] = (m[2], float(ast.literal_eval(m[3])))
             i += 1
-        elif m := re.fullmatch(r"every (\d+) ms task (\w+):", t):
+        elif m := re.fullmatch(r"every (\d+) ms(?: offset (\d+) ms)?(?: budget (\d+(?:\.\d*)?|\.\d+) us)? task (\w+):", t):
+            sched = timing(m[1], m[2], m[3], no)
             body, i = block(i + 1, lines[i + 1][0])
-            prog["tasks"].append((int(m[1]), m[2], body))
-        elif m := re.fullmatch(r"can (0x[0-9A-Fa-f]+) every (\d+) ms: (.+)", t):
+            prog["tasks"].append((*sched, m[4], body))
+        elif m := re.fullmatch(r"can (0x[0-9A-Fa-f]+) every (\d+) ms(?: offset (\d+) ms)?: (.+)", t):
+            sched = timing(m[2], m[3], None, no)
             fields, bits = [], 0
-            for f in m[3].split(","):
+            for f in m[4].split(","):
                 fm = re.fullmatch(r"\s*(\w+) as (u8|u16)(?: scale ([\d.]+))?\s*", f)
                 if not fm:
                     raise SyntaxError(f"line {no}: bad CAN field '{f.strip()}'")
@@ -89,7 +100,7 @@ def parse(src):
                 bits += fields[-1][1]
             if bits > 8:
                 raise SyntaxError(f"line {no}: CAN frame holds 8 bytes, this needs {bits}")
-            prog["can"].append((int(m[1], 16), int(m[2]), fields))
+            prog["can"].append((int(m[1], 16), *sched, fields))
             i += 1
         else:
             raise SyntaxError(f"line {no}: do not understand '{t}'")
@@ -121,10 +132,10 @@ class PyBackend:
         self.sig = list(prog["signals"])
         S = [v if prog["signals"][n][0] == "f64" else int(v) for n, (_, v) in prog["signals"].items()]
         out = ["def make(S, CAN, CNT, _sqrt, _clamp):"]
-        for period, name, body in prog["tasks"]:
+        for *_, name, body in prog["tasks"]:
             out.append(f"    def task_{name}():")
             out += self.block(prog, body, set(local_names(body)), 2) or ["        pass"]
-        for k, (_, period, fields) in enumerate(prog["can"]):
+        for k, (*_, fields) in enumerate(prog["can"]):
             out.append(f"    def can_{k}():")
             pos = 0
             for name, size, scale in fields:
@@ -135,10 +146,10 @@ class PyBackend:
             out.append(f"        CNT[{k}] += 1")
         out.append("    def run(t0, n):")
         out.append("        for tick in range(t0, t0 + n):")
-        for period, name, _ in prog["tasks"]:
-            out.append(f"            if tick % {period} == 0: task_{name}()")
-        for k, (_, period, _) in enumerate(prog["can"]):
-            out.append(f"            if tick % {period} == 0: can_{k}()")
+        for period, off, _, name, _ in prog["tasks"]:
+            out.append(f"            if tick % {period} == {off}: task_{name}()")
+        for k, (_, period, off, _, _) in enumerate(prog["can"]):
+            out.append(f"            if tick % {period} == {off}: can_{k}()")
         out += ["            pass", "    return run"]
         self.S, self.CAN, self.CNT = S, [[0] * 8 for _ in prog["can"]], [0] * len(prog["can"])
         env = {}
@@ -207,12 +218,20 @@ class PyBackend:
 class JitBackend:
     name = "machine code (JIT)"
 
-    def __init__(self, prog):
+    def __init__(self, prog, obj=None, target=None):
         import llvmlite.ir as ir, llvmlite.binding as llvm
         llvm.initialize_native_target(); llvm.initialize_native_asmprinter()
+        arm = target == "cortex-m4"                 # object only: no JIT, no cycle-counter kernel, soft-float doubles
+        if target and not arm:
+            raise SystemExit(f"unknown --target '{target}' (only cortex-m4)")
+        if arm:
+            llvm.initialize_all_targets(); llvm.initialize_all_asmprinters()
+            tm = llvm.Target.from_triple("thumbv7em-none-eabi").create_target_machine(cpu="cortex-m4", features="+soft-float", opt=3, abiname="aapcs")
         self.ir, D, I64, I8 = ir, ir.DoubleType(), ir.IntType(64), ir.IntType(8)
         self.D, self.I64, self.prog = D, I64, prog
-        mod = ir.Module("takt"); mod.triple = llvm.get_process_triple()
+        mod = ir.Module("tempo"); mod.triple = "thumbv7em-none-eabi" if arm else llvm.get_process_triple()
+        if arm:
+            mod.data_layout = str(tm.target_data)
         self.mod, self.g = mod, {}
         for name, (ty, init) in prog["signals"].items():
             g = ir.GlobalVariable(mod, D if ty == "f64" else I64, "S_" + name)
@@ -220,17 +239,19 @@ class JitBackend:
             self.g[name] = g
         tick = ir.GlobalVariable(mod, I64, "tick"); tick.initializer = ir.Constant(I64, 0)
         void = ir.FunctionType(ir.VoidType(), [])
-        calls = []
-        for period, name, body in prog["tasks"]:
+        calls = []                                  # schedule entries: (label, period, offset, budget us, function)
+        for period, off, bud, name, body in prog["tasks"]:
             fn = ir.Function(mod, void, "task_" + name)
+            fn.linkage = "internal"
             b = ir.IRBuilder(fn.append_basic_block("entry"))
             loc = {n: b.alloca(D, name=n) for n in local_names(body)}
             self.block(b, body, loc)
-            b.ret_void(); calls.append((period, fn))
-        for k, (_, period, fields) in enumerate(prog["can"]):
+            b.ret_void(); calls.append((name, period, off, bud, fn))
+        for k, (cid, period, off, bud, fields) in enumerate(prog["can"]):
             buf = ir.GlobalVariable(mod, ir.ArrayType(I8, 8), f"CAN_{k}"); buf.initializer = ir.Constant(buf.value_type, [0] * 8)
             cnt = ir.GlobalVariable(mod, I64, f"CNT_{k}"); cnt.initializer = ir.Constant(I64, 0)
             fn = ir.Function(mod, void, f"can_{k}")
+            fn.linkage = "internal"
             b = ir.IRBuilder(fn.append_basic_block("entry")); pos = 0
             for name, size, scale in fields:
                 raw = b.and_(b.fptosi(b.fdiv(self.load(b, name), ir.Constant(D, scale)), I64), ir.Constant(I64, (1 << 8 * size) - 1))
@@ -238,29 +259,72 @@ class JitBackend:
                     byte = b.trunc(b.lshr(raw, ir.Constant(I64, 8 * j)), I8)
                     b.store(byte, b.gep(buf, [ir.Constant(ir.IntType(32), 0), ir.Constant(ir.IntType(32), pos)])); pos += 1
             b.store(b.add(b.load(cnt), ir.Constant(I64, 1)), cnt)
-            b.ret_void(); calls.append((period, fn))
-        # the kernel: one tick = 1 ms; every task whose period divides the tick runs, shortest period first
-        run = ir.Function(mod, ir.FunctionType(ir.VoidType(), [I64]), "tk_run")
-        b = ir.IRBuilder(run.append_basic_block("entry"))
-        i = b.alloca(I64); b.store(ir.Constant(I64, 0), i)
-        head, body_bb, done = (run.append_basic_block(n) for n in ("head", "body", "done"))
-        b.branch(head); b.position_at_end(head)
-        b.cbranch(b.icmp_signed("<", b.load(i), run.args[0]), body_bb, done)
-        b.position_at_end(body_bb)
-        t = b.load(tick)
-        for period, fn in calls:
-            with b.if_then(b.icmp_signed("==", b.srem(t, ir.Constant(I64, period)), ir.Constant(I64, 0))):
-                b.call(fn, [])
-        b.store(b.add(t, ir.Constant(I64, 1)), tick)
-        b.store(b.add(b.load(i), ir.Constant(I64, 1)), i)
-        b.branch(head); b.position_at_end(done); b.ret_void()
+            b.ret_void(); calls.append((f"can 0x{cid:03X}", period, off, bud, fn))
+        self.entries = [c[:4] for c in calls]
+        # the kernel: one tick = 1 ms. Each entry has a countdown, loaded with its offset; at 0 it runs and reloads the
+        # period, then every counter counts down. No division. Order: tasks by period, then CAN frames.
+        G = lambda name, v=0: setattr(g := ir.GlobalVariable(mod, I64, name), "initializer", ir.Constant(I64, v)) or g
+        C = lambda v: ir.Constant(I64, v)
+        ctr = [G(f"CTR_{k}", c[2]) for k, c in enumerate(calls)]
+        if not arm:
+            rd = ir.Function(mod, ir.FunctionType(I64, []), "llvm.readcyclecounter")
+            cyc = ir.Function(mod, ir.FunctionType(I64, []), "tempo_cycles")
+            b = ir.IRBuilder(cyc.append_basic_block("entry")); b.ret(b.call(rd, []))
+            prof = {n: [G(f"{n}_{k}") for k in range(len(calls))] for n in ("ACT", "CYC", "MAX", "MISS", "BUD")}
+
+        def tick_fn(name, profiled):                # tempo_tick: exactly one tick (what a timer interrupt would call)
+            fn = ir.Function(mod, void, name); fn.attributes.add("alwaysinline")
+            b = ir.IRBuilder(fn.append_basic_block("entry"))
+            for k, (_, period, _, _, call) in enumerate(calls):
+                with b.if_then(b.icmp_signed("==", b.load(ctr[k]), C(0))):
+                    if profiled:
+                        t0 = b.call(rd, []); b.call(call, []); d = b.sub(b.call(rd, []), t0)
+                        for n, v in (("ACT", C(1)), ("CYC", d)):
+                            b.store(b.add(b.load(prof[n][k]), v), prof[n][k])
+                        mx = b.load(prof["MAX"][k])
+                        b.store(b.select(b.icmp_signed(">", d, mx), d, mx), prof["MAX"][k])
+                        b.store(b.add(b.load(prof["MISS"][k]), b.zext(b.icmp_signed(">", d, b.load(prof["BUD"][k])), I64)), prof["MISS"][k])
+                    else:
+                        b.call(call, [])
+                    b.store(C(period), ctr[k])
+                b.store(b.sub(b.load(ctr[k]), C(1)), ctr[k])
+            b.store(b.add(b.load(tick), C(1)), tick)
+            b.ret_void()
+            return fn
+
+        def loop_fn(name, step):                    # tempo_run(n): n ticks
+            run = ir.Function(mod, ir.FunctionType(ir.VoidType(), [I64]), name)
+            b = ir.IRBuilder(run.append_basic_block("entry"))
+            i = b.alloca(I64); b.store(C(0), i)
+            head, body_bb, done = (run.append_basic_block(n) for n in ("head", "body", "done"))
+            b.branch(head); b.position_at_end(head)
+            b.cbranch(b.icmp_signed("<", b.load(i), run.args[0]), body_bb, done)
+            b.position_at_end(body_bb); b.call(step, [])
+            b.store(b.add(b.load(i), C(1)), i)
+            b.branch(head); b.position_at_end(done); b.ret_void()
+
+        loop_fn("tempo_run", tick_fn("tempo_tick", False))
+        if not arm:
+            loop_fn("tempo_run_prof", tick_fn("tempo_tick_prof", True))
 
         m = llvm.parse_assembly(str(mod)); m.verify()
-        tm = llvm.Target.from_default_triple().create_target_machine(opt=3)
+        if not arm:
+            tm = llvm.Target.from_default_triple().create_target_machine(opt=3)
         pb = llvm.create_pass_builder(tm, llvm.create_pipeline_tuning_options(speed_level=3))
         pb.getModulePassManager().run(m, pb)
+        if obj:                                     # ahead-of-time path: native object file, no JIT needed
+            os.makedirs(os.path.dirname(os.path.abspath(obj)), exist_ok=True)
+            open(obj, "wb").write(tm.emit_object(m))
+            self.exported = [f.name for f in m.functions if not f.is_declaration and f.linkage == llvm.Linkage.external]
+            if arm:
+                return
         self.ee = llvm.create_mcjit_compiler(m, tm); self.ee.finalize_object()
-        self._run = ctypes.CFUNCTYPE(None, ctypes.c_int64)(self.ee.get_function_address("tk_run"))
+        addr = self.ee.get_function_address
+        self._run = ctypes.CFUNCTYPE(None, ctypes.c_int64)(addr("tempo_run"))
+        self._runp = ctypes.CFUNCTYPE(None, ctypes.c_int64)(addr("tempo_run_prof"))
+        self._tick = ctypes.CFUNCTYPE(None)(addr("tempo_tick"))
+        self._cycles = ctypes.CFUNCTYPE(ctypes.c_int64)(addr("tempo_cycles"))
+        self.hz = 0
 
     def load(self, b, name):
         v = b.load(self.g[name])
@@ -345,6 +409,29 @@ class JitBackend:
     def run(self, n):
         self._run(n)
 
+    def tick(self):
+        self._tick()
+
+    def run_prof(self, n):
+        if not self.hz:                             # calibrate the cycle counter against wall clock (~50 ms), set budgets
+            c0, t0 = self._cycles(), time.perf_counter()
+            while time.perf_counter() - t0 < 0.05: pass
+            self.hz = (self._cycles() - c0) / (time.perf_counter() - t0)
+            for k, (_, _, _, bud) in enumerate(self.entries):
+                self._write(f"BUD_{k}", int(bud * 1e-6 * self.hz))
+        self._runp(n)
+
+    def stats(self):                                # per entry: label, period, activations, avg ns, max ns, max % of budget, misses
+        rows = []
+        for k, (label, period, _, bud) in enumerate(self.entries):
+            act, cyc, mx, miss = (self._read(f"{n}_{k}", ctypes.c_int64) for n in ("ACT", "CYC", "MAX", "MISS"))
+            ns = 1e9 / self.hz
+            rows.append((label, period, act, cyc / act * ns if act else 0.0, mx * ns, mx * ns / (bud * 1000) * 100 if bud else float("inf"), miss))
+        return rows
+
+    def _write(self, name, v):
+        ctypes.c_int64.from_address(self.ee.get_global_value_address(name)).value = v
+
     def _read(self, name, ctype):
         return ctype.from_address(self.ee.get_global_value_address(name)).value
 
@@ -370,27 +457,113 @@ def report(be, prog, ms, load_s, run_s):
     print(f"  {run_s / ms * 1e9:.0f} ns per 1 ms tick = {run_s / ms * 100000:.4f} % of the time budget")
     for n, v in be.signals().items():
         print(f"  {n:10s} = {v:.6g}")
-    for (cid, period, _), (count, data) in zip(prog["can"], be.frames()):
+    for (cid, period, *_), (count, data) in zip(prog["can"], be.frames()):
         print(f"  CAN 0x{cid:03X} every {period} ms: {count} frames, last = {data.hex(' ').upper()}")
+
+
+REPS = 7
+
+
+def best_ns(run, n):                                # best of REPS runs of n ticks, ns per tick
+    ts = []
+    for _ in range(REPS):
+        t = time.perf_counter(); run(n); ts.append(time.perf_counter() - t)
+    return min(ts) / n * 1e9
+
+
+def find_cxx():                                     # MSYS2 first, then PATH. (Visual Studio cl needs vcvars: not used.)
+    for d in ("ucrt64", "mingw64", "clang64"):
+        for exe in ("g++.exe", "clang++.exe"):
+            if os.path.exists(p := rf"C:\msys64\{d}\bin\{exe}"):
+                return p
+    return shutil.which("g++") or shutil.which("clang++")
+
+
+def run_cpp(script, ms, tms):                       # compile <script stem>.cpp with -O2, run it; None if skipped
+    src = os.path.splitext(script)[0] + ".cpp"
+    if not os.path.exists(src):
+        return None
+    cxx = find_cxx()
+    if not cxx:
+        print("\nNo C++ compiler found (looked in C:\\msys64 and on PATH): C++ comparison skipped.")
+        return None
+    out = os.path.join(os.path.dirname(os.path.abspath(script)), "build", os.path.splitext(os.path.basename(src))[0] + (".exe" if os.name == "nt" else ""))
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    env = {**os.environ, "PATH": os.path.dirname(cxx) + os.pathsep + os.environ["PATH"]}    # so its DLLs resolve
+    cmd = [cxx, "-O2", "-ffp-contract=off", "-o", out, src]
+    try:
+        subprocess.run(cmd, env=env, check=True, capture_output=True, text=True)
+        txt = subprocess.run([out, str(ms), str(tms)], env=env, check=True, capture_output=True, text=True).stdout
+    except (subprocess.CalledProcessError, OSError) as e:
+        print(f"\nC++ comparison skipped, {cxx} failed: {(getattr(e, 'stderr', '') or str(e)).strip()[:300]}")
+        return None
+    r = {"cmd": " ".join(os.path.basename(c) if c == cxx else c for c in cmd), "sig": {}, "can": []}
+    for line in txt.splitlines():
+        w = line.split()
+        if w[0] == "S": r["sig"][w[1]] = float(w[2])
+        elif w[0] == "CAN": r["can"].append((int(w[1]), bytes.fromhex(w[2])))
+        elif w[0] == "NS": r["ns"] = float(w[1])
+    return r
+
+
+def stats_table(be):
+    print(f"\n{'entry':14s} {'period':>8s} {'runs':>8s} {'avg ns':>9s} {'max ns':>10s} {'max %budget':>12s} {'misses':>7s}")
+    for label, period, act, avg, mx, pct, miss in be.stats():
+        print(f"{label:14s} {str(period) + ' ms':>8s} {act:8d} {avg:9.1f} {mx:10.0f} {pct:12.2f} {miss:7d}")
+    print(f"(cycle counter {be.hz / 1e9:.3f} GHz, calibrated against perf_counter; each time includes two counter reads)")
+
+
+def realtime(be, seconds):
+    print(f"Soft real time on a hosted OS ({sys.platform}), NOT hard real time: ticks are released by spinning on "
+          f"time.perf_counter, nothing stops the OS from pausing this process.")
+    n, lat = int(seconds * 1000), []
+    t0 = time.perf_counter()
+    for k in range(n):
+        due = t0 + k * 0.001
+        while (now := time.perf_counter()) < due: pass
+        lat.append(now - due); be.tick()
+    print(f"{n} ticks at 1 ms: release jitter max {max(lat) * 1e6:.1f} us, average {sum(lat) / n * 1e6:.1f} us, "
+          f"released more than 1 ms late: {sum(x > 0.001 for x in lat)}")
 
 
 def main(argv):
     if len(argv) < 2:
         sys.exit(__doc__)
-    ms = int(argv[argv.index("--ms") + 1]) if "--ms" in argv else 60_000
+    arg = lambda flag, default: argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) and not argv[argv.index(flag) + 1].startswith("--") else default
+    ms = int(arg("--ms", 60_000))
     prog = parse(open(argv[1], encoding="utf-8").read())
-    if "--bench" in argv:
+    if "--emit" in argv:
+        be = JitBackend(prog, arg("--emit", "tempo.o"), arg("--target", None))
+        print(f"wrote {arg('--emit', 'tempo.o')} ({os.path.getsize(arg('--emit', 'tempo.o'))} bytes); exported functions: {', '.join(be.exported)}")
+    elif "--stats" in argv:
+        be = JitBackend(prog)
+        be.run_prof(ms); stats_table(be)
+    elif "--rt" in argv:
+        realtime(JitBackend(prog), float(arg("--rt", 2)))
+    elif "--bench" in argv:
         jit, jl, jr = timed(JitBackend, prog, ms)
         py, pl, pr = timed(PyBackend, prog, ms)
         report(jit, prog, ms, jl, jr); report(py, prog, ms, pl, pr)
         a, b = jit.signals(), py.signals()
         worst = max(abs(a[k] - b[k]) / max(1.0, abs(b[k])) for k in a)
-        same = worst < 1e-9 and jit.frames() == py.frames()
+        same = a == b and jit.frames() == py.frames()          # bit for bit
         print(f"\nSame results on both backends: {'YES' if same else 'NO'} (largest relative difference {worst:.2e})")
         print(f"Speed-up of machine code over plain Python: {pr / jr:.0f}x")
+        tms = max(ms, 1_000_000)
+        cpp = run_cpp(argv[1], ms, tms)
+        if cpp:
+            same_cpp = cpp["sig"] == a and cpp["can"] == jit.frames()
+            same = same and same_cpp
+            print(f"C++ ({cpp['cmd']}) gives the same signals and CAN bytes as the JIT after {ms} ticks: {'YES' if same_cpp else 'NO'}")
+        j = best_ns(jit.run, tms)
+        print(f"\nTiming: best of {REPS} runs of {tms} ticks each, state carried over, loading excluded.")
+        print(f"  machine code (JIT): {j:.2f} ns per tick")
+        if cpp:
+            print(f"  hand-written C++:   {cpp['ns']:.2f} ns per tick   (JIT / C++ = {j / cpp['ns']:.2f})")
         sys.exit(0 if same else 1)
-    be, load_s, run_s = timed(PyBackend if "--py" in argv else JitBackend, prog, ms)
-    report(be, prog, ms, load_s, run_s)
+    else:
+        be, load_s, run_s = timed(PyBackend if "--py" in argv else JitBackend, prog, ms)
+        report(be, prog, ms, load_s, run_s)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-# demo.tk : a cruise controller, a gearbox and a simple vehicle, as Takt tasks.
-# Run:  python takt.py demo.tk          Compare backends:  python takt.py demo.tk --bench
+# demo.tempo : a cruise controller, a gearbox and a simple vehicle, as Tempo tasks.
+# Run:  python tempo.py demo.tempo          Compare backends:  python tempo.py demo.tempo --bench
 
 signal target: f64 = 30          # cruise target, m/s
 signal speed: f64 = 0            # m/s
